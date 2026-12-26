@@ -285,7 +285,9 @@ def _gpu_setup(micro_batches, monkeypatch, **extra_args):
 @pytest.mark.parametrize("micro_batches", [1, 3])
 def test_output_layer_runs_gemm_fp8_and_stays_close_to_bf16(micro_batches, monkeypatch):
     import torch
-    from megatron.core.num_microbatches_calculator import destroy_num_microbatches_calculator
+    from megatron.core.num_microbatches_calculator import (
+        destroy_num_microbatches_calculator,
+    )
 
     pt, TransformerConfig = _gpu_setup(micro_batches, monkeypatch)
 
@@ -369,14 +371,18 @@ def test_fwd_only_logits_are_fp8_layers_and_gradients_are_bf16_layers_bitwise(
     gradients equal to Megatron's BF16 ColumnParallelLinear's for the same incoming gradient, bit for bit."""
     import torch
     from megatron.core import tensor_parallel
-    from megatron.core.num_microbatches_calculator import destroy_num_microbatches_calculator
+    from megatron.core.num_microbatches_calculator import (
+        destroy_num_microbatches_calculator,
+    )
 
     if fusion:
         pytest.importorskip("fused_weight_gradient_mlp_cuda")
     hidden, vocab, tokens = 2880, 8192, 1024
 
     def build(fwd_only, bf16=False):
-        pt, TransformerConfig = _gpu_setup(micro_batches, monkeypatch, turbo_fp8_output_layer_fwd_only=fwd_only)
+        pt, TransformerConfig = _gpu_setup(
+            micro_batches, monkeypatch, turbo_fp8_output_layer_fwd_only=fwd_only
+        )
         config = TransformerConfig(
             num_layers=1,
             hidden_size=hidden,
@@ -389,7 +395,9 @@ def test_fwd_only_logits_are_fp8_layers_and_gradients_are_bf16_layers_bitwise(
         )
         kw = dict(config=config, init_method=lambda w: torch.nn.init.normal_(w, std=0.02), bias=False)
         kw.update(skip_bias_add=False, gather_output=False)
-        layer = (tensor_parallel.ColumnParallelLinear if bf16 else pt.PrimusTurboOutputLayer)(hidden, vocab, **kw)
+        layer = (tensor_parallel.ColumnParallelLinear if bf16 else pt.PrimusTurboOutputLayer)(
+            hidden, vocab, **kw
+        )
         layer = layer.cuda()
         assert bf16 or layer.fp8_forward_only is fwd_only
         return layer
@@ -404,8 +412,13 @@ def test_fwd_only_logits_are_fp8_layers_and_gradients_are_bf16_layers_bitwise(
         layer.is_first_microbatch = True
 
     torch.manual_seed(0)
-    xs = [torch.randn(tokens // 2, 2, hidden, device="cuda", dtype=torch.bfloat16) for _ in range(micro_batches)]
-    gs = [torch.randn(tokens // 2, 2, vocab, device="cuda", dtype=torch.bfloat16) * 1e-3 for _ in range(micro_batches)]
+    xs = [
+        torch.randn(tokens // 2, 2, hidden, device="cuda", dtype=torch.bfloat16) for _ in range(micro_batches)
+    ]
+    gs = [
+        torch.randn(tokens // 2, 2, vocab, device="cuda", dtype=torch.bfloat16) * 1e-3
+        for _ in range(micro_batches)
+    ]
     got = {name: {"out": [], "dx": []} for name in layers}
     for name, layer in layers.items():
         for x, g in zip(xs, gs):
@@ -430,7 +443,9 @@ def test_fwd_only_logits_are_fp8_layers_and_gradients_are_bf16_layers_bitwise(
 
 
 def test_bwd_rowwise_requires_fwd_only(mod):
-    mod.validate_turbo_fp8_output_layer(args(turbo_fp8_output_layer_fwd_only=True, turbo_fp8_output_layer_bwd_rowwise=True))
+    mod.validate_turbo_fp8_output_layer(
+        args(turbo_fp8_output_layer_fwd_only=True, turbo_fp8_output_layer_bwd_rowwise=True)
+    )
     with pytest.raises(ValueError, match="requires turbo_fp8_output_layer_fwd_only"):
         mod.validate_turbo_fp8_output_layer(args(turbo_fp8_output_layer_bwd_rowwise=True))
 
@@ -452,7 +467,9 @@ def test_bwd_rowwise_keeps_logits_and_wgrad_bitwise_and_dgrad_close(micro_batche
     """turbo_fp8_output_layer_bwd_rowwise: logits and weight gradient equal to fwd_only's bit for bit;
     the input gradient on the rowwise FP8 GEMM, close to FP32 and no further than the tensorwise one."""
     import torch
-    from megatron.core.num_microbatches_calculator import destroy_num_microbatches_calculator
+    from megatron.core.num_microbatches_calculator import (
+        destroy_num_microbatches_calculator,
+    )
 
     if fusion:
         pytest.importorskip("fused_weight_gradient_mlp_cuda")
@@ -496,7 +513,9 @@ def test_bwd_rowwise_keeps_logits_and_wgrad_bitwise_and_dgrad_close(micro_batche
         layer.is_first_microbatch = True
 
     torch.manual_seed(0)
-    xs = [torch.randn(tokens // 2, 2, hidden, device="cuda", dtype=torch.bfloat16) for _ in range(micro_batches)]
+    xs = [
+        torch.randn(tokens // 2, 2, hidden, device="cuda", dtype=torch.bfloat16) for _ in range(micro_batches)
+    ]
     gs = []
     for _ in range(micro_batches):
         p = torch.softmax(torch.randn(tokens, vocab, device="cuda") * 2, dim=-1)
@@ -543,28 +562,52 @@ def test_bwd_impl_values_are_checked(mod):
 @pytest.mark.parametrize("fusion", [False, True])
 @pytest.mark.parametrize("sigma", [0.5, 3.0])
 def test_bwd_hipblaslt_topout_errors_within_3x_bf16(impl, fusion, sigma, monkeypatch):
-    """turbo_fp8_output_layer_bwd_impl on hipBLASLt: logits equal to M41's bit for bit; dX and dW within
-    3x the BF16 backward's error against FP32 (dW bitwise M41's when only the dgrad is FP8)."""
+    """turbo_fp8_output_layer_bwd_impl on hipBLASLt: logits equal to turbo_fp8_output_layer_fwd_only's bit for bit; dX and dW within
+    3x the BF16 backward's error against FP32 (dW bitwise turbo_fp8_output_layer_fwd_only's when only the dgrad is FP8).
+    """
     import torch
-    from megatron.core.num_microbatches_calculator import destroy_num_microbatches_calculator
+    from megatron.core.num_microbatches_calculator import (
+        destroy_num_microbatches_calculator,
+    )
 
     if fusion:
         pytest.importorskip("fused_weight_gradient_mlp_cuda")
     hidden, vocab, tokens, micro_batches = 2880, 8192, 1024, 2
 
     def build(extra):
-        pt, TransformerConfig = _gpu_setup(micro_batches, monkeypatch, turbo_fp8_output_layer_fwd_only=True, **extra)
-        config = TransformerConfig(num_layers=1, hidden_size=hidden, num_attention_heads=8, fp8="hybrid",
-                                   fp8_recipe="tensorwise", bf16=True, params_dtype=torch.bfloat16,
-                                   gradient_accumulation_fusion=fusion)
-        return pt.PrimusTurboOutputLayer(hidden, vocab, config=config, init_method=lambda w: torch.nn.init.normal_(w, std=0.02),
-                                         bias=False, skip_bias_add=False, gather_output=False).cuda()
+        pt, TransformerConfig = _gpu_setup(
+            micro_batches, monkeypatch, turbo_fp8_output_layer_fwd_only=True, **extra
+        )
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=hidden,
+            num_attention_heads=8,
+            fp8="hybrid",
+            fp8_recipe="tensorwise",
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            gradient_accumulation_fusion=fusion,
+        )
+        return pt.PrimusTurboOutputLayer(
+            hidden,
+            vocab,
+            config=config,
+            init_method=lambda w: torch.nn.init.normal_(w, std=0.02),
+            bias=False,
+            skip_bias_add=False,
+            gather_output=False,
+        ).cuda()
 
-    layers = {"m41": build({}), "fp8": build(dict(turbo_fp8_output_layer_bwd_rowwise=True, turbo_fp8_output_layer_bwd_impl=impl))}
+    layers = {
+        "m41": build({}),
+        "fp8": build(dict(turbo_fp8_output_layer_bwd_rowwise=True, turbo_fp8_output_layer_bwd_impl=impl)),
+    }
     with torch.no_grad():
         layers["fp8"].weight.copy_(layers["m41"].weight)
     torch.manual_seed(0)
-    xs = [torch.randn(tokens // 2, 2, hidden, device="cuda", dtype=torch.bfloat16) for _ in range(micro_batches)]
+    xs = [
+        torch.randn(tokens // 2, 2, hidden, device="cuda", dtype=torch.bfloat16) for _ in range(micro_batches)
+    ]
     gs, gs32 = [], []  # the FP32 softmax - onehot is the reference's; the layers get its BF16 rounding
     for _ in range(micro_batches):
         p = torch.softmax(torch.randn(tokens, vocab, device="cuda") * sigma, dim=-1)
@@ -610,10 +653,12 @@ def test_bwd_hipblaslt_topout_errors_within_3x_bf16(impl, fusion, sigma, monkeyp
 @pytest.mark.skipif(not _have_turbo_gpu(), reason="needs a GPU with Primus-Turbo and Transformer Engine")
 def test_fp8_transpose_and_column_cast():
     import torch
-
-    from primus.backends.megatron.core.extensions._triton.output_rowwise_dgrad import cast_cols_t, transpose_2d
-
     from primus_turbo.pytorch.core.low_precision import float8_e4m3
+
+    from primus.backends.megatron.core.extensions._triton.output_rowwise_dgrad import (
+        cast_cols_t,
+        transpose_2d,
+    )
 
     q = torch.randn(300, 520, device="cuda").to(float8_e4m3)
     assert torch.equal(transpose_2d(q).view(torch.uint8), q.view(torch.uint8).t().contiguous())

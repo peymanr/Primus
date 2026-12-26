@@ -243,7 +243,7 @@ def test_start_grad_sync_routes_only_expert_groups(monkeypatch, megatron_shard_b
     monkeypatch.setattr(
         impl,
         "reduce_scatter_fp8",
-        lambda shard, grad, group, average: calls.append(("fp8", average)) or impl._Handle(None),
+        lambda shard, grad, group, average, factor=None: calls.append(("fp8", average)) or impl._Handle(None),
     )
     wrapped = impl.make_start_grad_sync(original)
 

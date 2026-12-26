@@ -17,11 +17,11 @@ scales update from the recorded amaxes in one batched set of kernels:
     scale = fp8_max / max(amax history)    (history length ``turbo_fp8_amax_history_len``, default 1)
 
 A zero or non-finite amax keeps the previous scale. Before the first update (the first step) the
-casts use current scaling, as today, and record the amax with one extra ``abs().amax()``.
+casts use current scaling and record the amax with one extra ``abs().amax()``.
 
 The GEMMs are Turbo's (``gemm_fp8_impl``) with the same operands, layouts and backends as
-``gemm_fp8``'s tensorwise path, so with the scale equal to today's current-scaling scale the FP8
-data and the output are bit-identical to today's.
+``gemm_fp8``'s tensorwise path, so with the scale equal to the current-scaling scale the FP8
+data and the output are bit-identical to the current-scaling path's.
 
 CUDA graphs: each linear's scale and amax buffers are allocated once and only written in place, and
 the update runs outside the captured region, so a captured block reads the current scales from fixed
@@ -32,7 +32,7 @@ that the update already ran for.
 
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import List
 
 import torch
 from primus_turbo.pytorch.core.low_precision import ScalingGranularity
@@ -103,7 +103,9 @@ class _Registry:
         scales = [s.scales for s in self.states]
         if self.history is None:
             device = amaxes[0].device
-            self.history = torch.zeros(self.history_len, len(amaxes), _NTRACKS, dtype=torch.float32, device=device)
+            self.history = torch.zeros(
+                self.history_len, len(amaxes), _NTRACKS, dtype=torch.float32, device=device
+            )
             self.fp8_max = torch.tensor([s.fp8_max for s in self.states], dtype=torch.float32, device=device)
             self._idx = 0
         # amax over the slots; NaN propagates (torch.amax), so a non-finite tensor keeps its scale
@@ -112,8 +114,11 @@ class _Registry:
         amax = self.history[0] if self.history_len == 1 else self.history.amax(dim=0)
         # Turbo's tensorwise scale: fp8_max / max(amax, 1e-12), in float32; a zero or non-finite
         # amax keeps the previous scale
-        new = torch.where((amax > 0) & torch.isfinite(amax), self.fp8_max / torch.clamp(amax, min=1e-12),
-                          torch.stack(scales))
+        new = torch.where(
+            (amax > 0) & torch.isfinite(amax),
+            self.fp8_max / torch.clamp(amax, min=1e-12),
+            torch.stack(scales),
+        )
         torch._foreach_copy_(scales, list(new.unbind(0)))
         torch._foreach_zero_(amaxes)
         for s in self.states:
@@ -155,12 +160,34 @@ class _DelayedFP8Linear(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, x, weight, w_fp8, w_scale_inv, w_fp8_t, st, fwd_dtype, bwd_dtype, out_dtype,
-                default_backend, fuse_pattern):
+    def forward(
+        ctx,
+        x,
+        weight,
+        w_fp8,
+        w_scale_inv,
+        w_fp8_t,
+        st,
+        fwd_dtype,
+        bwd_dtype,
+        out_dtype,
+        default_backend,
+        fuse_pattern,
+    ):
         fuse, main_grad = _setup_fused_grad_accum(weight, fuse_pattern)
         x_fp8, x_scale_inv = _cast(x, fwd_dtype, st, X)
-        out = gemm_fp8_impl(x_fp8, x_scale_inv, False, w_fp8, w_scale_inv, True, out_dtype, False,
-                            granularity=_TW.value, default_backend=default_backend)
+        out = gemm_fp8_impl(
+            x_fp8,
+            x_scale_inv,
+            False,
+            w_fp8,
+            w_scale_inv,
+            True,
+            out_dtype,
+            False,
+            granularity=_TW.value,
+            default_backend=default_backend,
+        )
         nt = _deter_use_nt_layout_gemm_in_bwd(False, True)
         if nt:
             x_fp8 = _transpose(x_fp8)
@@ -178,25 +205,68 @@ class _DelayedFP8Linear(torch.autograd.Function):
         g_fp8, g_si = _cast(grad_out, ctx.bwd_dtype, ctx.st, G)
         tw, be = _TW.value, ctx.default_backend
         if ctx.nt:
-            dx = gemm_fp8_impl(g_fp8, g_si, False, b_fp8, b_si, True, ctx.out_dtype, False,
-                               granularity=tw, default_backend=be)
-            dw = _bgrad_gemm_fp8_impl_wrapper(a_fp8, a_si, False, _transpose(g_fp8), g_si, True, ctx.out_dtype,
-                                              True, granularity=tw, default_backend=be,
-                                              inplace_add_to_out=ctx.fuse, out=ctx.main_grad)
+            dx = gemm_fp8_impl(
+                g_fp8,
+                g_si,
+                False,
+                b_fp8,
+                b_si,
+                True,
+                ctx.out_dtype,
+                False,
+                granularity=tw,
+                default_backend=be,
+            )
+            dw = _bgrad_gemm_fp8_impl_wrapper(
+                a_fp8,
+                a_si,
+                False,
+                _transpose(g_fp8),
+                g_si,
+                True,
+                ctx.out_dtype,
+                True,
+                granularity=tw,
+                default_backend=be,
+                inplace_add_to_out=ctx.fuse,
+                out=ctx.main_grad,
+            )
         else:
-            dx = gemm_fp8_impl(g_fp8, g_si, False, b_fp8, b_si, False, ctx.out_dtype, False,
-                               granularity=tw, default_backend=be)
-            dw = _bgrad_gemm_fp8_impl_wrapper(a_fp8, a_si, True, g_fp8, g_si, False, ctx.out_dtype,
-                                              True, granularity=tw, default_backend=be,
-                                              inplace_add_to_out=ctx.fuse, out=ctx.main_grad)
+            dx = gemm_fp8_impl(
+                g_fp8,
+                g_si,
+                False,
+                b_fp8,
+                b_si,
+                False,
+                ctx.out_dtype,
+                False,
+                granularity=tw,
+                default_backend=be,
+            )
+            dw = _bgrad_gemm_fp8_impl_wrapper(
+                a_fp8,
+                a_si,
+                True,
+                g_fp8,
+                g_si,
+                False,
+                ctx.out_dtype,
+                True,
+                granularity=tw,
+                default_backend=be,
+                inplace_add_to_out=ctx.fuse,
+                out=ctx.main_grad,
+            )
         return dx, dw, None, None, None, None, None, None, None, None, None
 
 
-def delayed_fp8_linear(module, x: torch.Tensor, weight: torch.Tensor, quant_config, fuse_pattern,
-                       is_first_microbatch: bool) -> torch.Tensor:
+def delayed_fp8_linear(
+    module, x: torch.Tensor, weight: torch.Tensor, quant_config, fuse_pattern, is_first_microbatch: bool
+) -> torch.Tensor:
     """The FP8 forward of a Turbo dense linear (``x @ weight.T``) with delayed-scale casts.
 
-    The weight is cast once per step, on the first micro-batch (as today's cached weight buffer),
+    The weight is cast once per step, on the first micro-batch (as the current-scaling path's cached weight buffer),
     and kept on ``module``.
     """
     cfg = quant_config.data()
@@ -217,10 +287,12 @@ def delayed_fp8_linear(module, x: torch.Tensor, weight: torch.Tensor, quant_conf
             if cached is not None and cached[0].shape == w_fp8.shape:
                 # in place: a captured graph reads the weight cast at the addresses it was captured with
                 cached[0].copy_(w_fp8)
-                cached[1].copy_(w_si.reshape(cached[1].shape))  # current scaling gives shape (), a held scale (1,)
+                cached[1].copy_(
+                    w_si.reshape(cached[1].shape)
+                )  # current scaling gives shape (), a held scale (1,)
             else:
-                # no transposed copy is kept (the backward transposes, as today's current-scaling path
-                # does): the cache costs the memory of today's quantized_weight_buffer, left empty here
+                # no transposed copy is kept (the backward transposes, as the current-scaling path
+                # does): the cache costs the memory of the current-scaling path's quantized_weight_buffer, left empty here
                 module._fp8_delayed_w = (w_fp8, w_si, None)
     w_fp8, w_si, w_t = module._fp8_delayed_w
     backend = getattr(cfg, "default_backend", None)
@@ -228,5 +300,6 @@ def delayed_fp8_linear(module, x: torch.Tensor, weight: torch.Tensor, quant_conf
 
     default_backend = (backend or BackendType.HIPBLASLT).value
     out_dtype = torch.promote_types(x.dtype, weight.dtype)  # gemm_fp8's default
-    return _DelayedFP8Linear.apply(x, weight, w_fp8, w_si, w_t, st, fwd_dtype, bwd_dtype, out_dtype,
-                                   default_backend, fuse_pattern)
+    return _DelayedFP8Linear.apply(
+        x, weight, w_fp8, w_si, w_t, st, fwd_dtype, bwd_dtype, out_dtype, default_backend, fuse_pattern
+    )

@@ -18,20 +18,24 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from megatron.core.num_microbatches_calculator import (
+
+if not torch.cuda.is_available():
+    pytest.skip("requires a GPU (Primus-Turbo's fused grouped MLP)", allow_module_level=True)
+
+from megatron.core.num_microbatches_calculator import (  # noqa: E402
     reconfigure_num_microbatches_calculator,
 )
-from megatron.training import global_vars
-from primus_turbo.pytorch.core.utils import is_gfx950
+from megatron.training import global_vars  # noqa: E402
+from primus_turbo.pytorch.core.utils import is_gfx950  # noqa: E402
 
-import primus.backends.megatron.core.transformer.experts as experts_mod
-from primus.backends.megatron.core.extensions.primus_turbo import (
+import primus.backends.megatron.core.transformer.experts as experts_mod  # noqa: E402
+from primus.backends.megatron.core.extensions.primus_turbo import (  # noqa: E402
     primus_turbo_fp8_autocast,
 )
-from primus.backends.megatron.patches.moe_patches import (
+from primus.backends.megatron.patches.moe_patches import (  # noqa: E402
     deferred_expert_wgrad_patches as patch_mod,
 )
-from tests.unit_tests.megatron.moe.test_fused_grouped_gemm import (  # noqa: F401
+from tests.unit_tests.megatron.moe.test_fused_grouped_gemm import (  # noqa: F401,E402
     TEGroupedMLPSubmodules,
     _build_config,
     _copy_weights,
@@ -118,7 +122,11 @@ def test_deferred_wgrad_bitwise(pg_collection, monkeypatch, group_lens_name, num
     group_lens = _GROUP_LENS[group_lens_name]
     config = _build_config("tensorwise")
     reconfigure_num_microbatches_calculator(
-        rank=0, rampup_batch_size=None, global_batch_size=num_microbatches, micro_batch_size=1, data_parallel_size=1
+        rank=0,
+        rampup_batch_size=None,
+        global_batch_size=num_microbatches,
+        micro_batch_size=1,
+        data_parallel_size=1,
     )
     ref = _build(config, pg_collection, monkeypatch)
     new = _build(config, pg_collection, monkeypatch)
@@ -133,7 +141,9 @@ def test_deferred_wgrad_bitwise(pg_collection, monkeypatch, group_lens_name, num
         assert torch.equal(a.weights.main_grad, b.weights.main_grad)
 
     node = _MlpNode(new)
-    with primus_turbo_fp8_autocast(enabled=False, enabled_turbo=True, turbo_quant_config=_quant_config("tensorwise")):
+    with primus_turbo_fp8_autocast(
+        enabled=False, enabled_turbo=True, turbo_quant_config=_quant_config("tensorwise")
+    ):
         for mb in range(num_microbatches):
             x, probs, grad_out, tpe = _make_inputs(group_lens, seed=100 + mb)
             runs = {}
@@ -183,7 +193,9 @@ def test_unarmed_backward_is_todays(pg_collection, monkeypatch):
     keep = _attach_main_grad_and_hooks(ref, [])
     keep += _attach_main_grad_and_hooks(new, fired, new.wgrad_deferral)
     x, probs, grad_out, tpe = _make_inputs(_GROUP_LENS["ragged"], seed=5)
-    with primus_turbo_fp8_autocast(enabled=False, enabled_turbo=True, turbo_quant_config=_quant_config("tensorwise")):
+    with primus_turbo_fp8_autocast(
+        enabled=False, enabled_turbo=True, turbo_quant_config=_quant_config("tensorwise")
+    ):
         for mlp in (ref, new):
             out, _ = mlp(x.clone().requires_grad_(True), tpe, probs.clone().requires_grad_(True))
             out.backward(grad_out)

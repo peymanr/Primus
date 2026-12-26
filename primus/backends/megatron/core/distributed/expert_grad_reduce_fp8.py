@@ -70,9 +70,13 @@ class _State:
         self.slots = [[None, None, None] for _ in range(DEPTH)]  # [send, recv, event of its last sum]
         self.turn = 0
         self.dispatches = 0
-        # PRIMUS_EGR_FOLD_SCALE=1: apply the bucket's power-of-two gradient scaling inside the
-        # quantize kernel instead of a separate multiply of the whole bucket on the compute stream.
-        self.fold_scale = os.environ.get("PRIMUS_EGR_FOLD_SCALE", "0") == "1"
+
+    @property
+    def fold_scale(self) -> bool:
+        """PRIMUS_EGR_FOLD_SCALE=1: apply the bucket's power-of-two gradient scaling inside the quantize
+        kernel instead of a separate multiply of the whole bucket on the compute stream. Read at each use,
+        so a launcher or a config's env block may set it after import."""
+        return os.environ.get("PRIMUS_EGR_FOLD_SCALE", "0") == "1"
 
     def stream_pair(self, device: torch.device):
         """(quantize stream, sum stream) of ``device``."""

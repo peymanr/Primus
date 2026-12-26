@@ -48,7 +48,8 @@ def _installed() -> bool:
 def enabled(args) -> bool:
     """``turbo_fp8_output_layer``, or ``turbo_fp8_output_layer_fwd_only`` which implies it."""
     return bool(
-        getattr(args, "turbo_fp8_output_layer", False) or getattr(args, "turbo_fp8_output_layer_fwd_only", False)
+        getattr(args, "turbo_fp8_output_layer", False)
+        or getattr(args, "turbo_fp8_output_layer_fwd_only", False)
     )
 
 
@@ -71,7 +72,10 @@ def validate_turbo_fp8_output_layer(args):
             text
             for bad, text in (
                 (
-                    not (getattr(args, "turbo_fp8_output_layer_bwd_rowwise", False) and impl == "hipblaslt_topout"),
+                    not (
+                        getattr(args, "turbo_fp8_output_layer_bwd_rowwise", False)
+                        and impl == "hipblaslt_topout"
+                    ),
                     "turbo_fp8_output_layer_bwd_impl: hipblaslt_topout (with turbo_fp8_output_layer_bwd_rowwise)",
                 ),
                 (

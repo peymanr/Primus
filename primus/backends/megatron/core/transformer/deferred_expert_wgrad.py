@@ -17,10 +17,10 @@ Here the op's backward is Turbo's own backward function, run with its two
 accumulate into ``main_grad``, the case that can be moved). ``backward_dw`` then runs the recorded
 calls, unchanged and in the same order (fc2, then fc1), on the same stream, and fires the experts'
 DDP grad-ready hooks that were held back during the backward, in the order they arrived. Nothing
-between the two touches the expert ``main_grad``, so every value is bitwise today's.
+between the two touches the expert ``main_grad``, so every value is bitwise the default path's.
 
 The deferral is armed only inside the combined-1F1B ``mlp`` node's backward
-(``deferred_expert_wgrad_patches``); any other backward of the experts runs today's path.
+(``deferred_expert_wgrad_patches``); any other backward of the experts runs the default path.
 """
 
 import importlib

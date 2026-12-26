@@ -111,12 +111,14 @@ turbo_fp8_output_layer_fwd_only: false
 # With turbo_fp8_output_layer_fwd_only (required): the output layer's input gradient dY @ W on Turbo's
 # rowwise FP8 GEMM, dY cast per token (each row's largest entry, the label's, left out of the cast and
 # added back exactly) and W per column of the hidden size (e4m3), once a step for W.
-# Logits and the BF16 weight gradient unchanged (bit for bit). A numerics change (the dgrad's).
+# With turbo_fp8_output_layer_bwd_impl: turbo_ck (the default), the logits and the BF16 weight gradient are
+# unchanged (bit for bit); hipblaslt_topout also runs the wgrad in e4m3 (below). A numerics change (the dgrad's).
 turbo_fp8_output_layer_bwd_rowwise: false
-# With turbo_fp8_output_layer_bwd_rowwise: where its GEMMs run. turbo_ck: the dgrad on Turbo's rowwise
+# With turbo_fp8_output_layer_bwd_rowwise: where its GEMMs run, one of turbo_ck, hipblaslt_topout and
+# dgrad_hipblaslt_topout. turbo_ck: the dgrad on Turbo's rowwise
 # GEMM, BF16 wgrad (as above). hipblaslt_topout: dgrad and wgrad in e4m3 on hipBLASLt (torch._scaled_mm),
 # one top-out cast of dY per token shared by both, the label entry added back exactly to dX and dW.
-# dgrad_hipblaslt_topout: the dgrad so, the wgrad BF16 (bit for bit M41's).
+# dgrad_hipblaslt_topout: the dgrad so, the wgrad BF16 (bit for bit turbo_fp8_output_layer_fwd_only's).
 turbo_fp8_output_layer_bwd_impl: turbo_ck
 # With turbo_fp8_output_layer_bwd_impl: hipblaslt_topout: the cross entropy's backward writes the
 # per-token e4m3 top-out rows of dY, their transpose, scales and label entries directly (one fused
@@ -144,7 +146,7 @@ turbo_grouped_gemm_wgrad_accum_fusion: null
 # Run the fused grouped MLP's two expert wgrad GEMMs (FP8 tensorwise, accumulating into main_grad) in the
 # combined-1F1B mlp node's backward_dw instead of its backward, so DeepEP's dispatch-backward starts after
 # the dgrad. Same GEMM calls, same order, same DDP hooks: bitwise-identical gradients. Requires
-# turbo_fused_grouped_gemm and overlap_moe_expert_parallel_comm; other recipes keep today's order.
+# turbo_fused_grouped_gemm and overlap_moe_expert_parallel_comm; other recipes keep the default order.
 turbo_fused_grouped_gemm_delay_wgrad: false
 # Hand the fused grouped MLP its input and output gradient already in FP8 (tensorwise current
 # scaling only): the DeepEP dispatcher quantizes the dispatched tokens before permute, and the
@@ -161,6 +163,8 @@ turbo_grouped_gemm_cache_quantized_weights: true
 # from the previous step(s), recording each tensor's abs-max in the cast's own read, instead of an
 # amax pass before every cast. Scale = fp8_max / max(the last turbo_fp8_amax_history_len amaxes),
 # updated before each step; the first step uses current scaling. A numerics change (delayed scales).
+# Requires enable_primus_turbo, use_turbo_gemm, fp8 with fp8_recipe tensorwise, and turbo_fp8_amax_history_len
+# an integer in 1..16.
 turbo_fp8_delayed_scaling: false
 turbo_fp8_amax_history_len: 1
 # With turbo_fp8_permute at turbo_sync_free_moe_stage 2: cast to FP8 in the permute's load, forward and

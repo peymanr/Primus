@@ -835,7 +835,7 @@ def _is_fp4_or_fp8_enabled():
 def _turbo_fp8_delayed_scaling(module, quant_config) -> bool:
     """``turbo_fp8_delayed_scaling``: the dense linears' tensorwise FP8 casts use delayed scales
     (``turbo_fp8_delayed.py``). Off, outside FP8 tensorwise current scaling, or on a class that opts
-    out (the output layer), keeps today's path."""
+    out (the output layer), keeps the default path."""
     if not quant_config.current_scaling() or not getattr(module, "fp8_delayed_scaling_capable", True):
         return False
     try:
@@ -846,7 +846,9 @@ def _turbo_fp8_delayed_scaling(module, quant_config) -> bool:
 
 def delayed_fp8_linear(*args):
     # imported on use: the module reaches into Turbo's gemm_fp8 internals, which only this switch needs
-    from primus.backends.megatron.core.extensions.turbo_fp8_delayed import delayed_fp8_linear as impl
+    from primus.backends.megatron.core.extensions.turbo_fp8_delayed import (
+        delayed_fp8_linear as impl,
+    )
 
     return impl(*args)
 
@@ -2427,7 +2429,9 @@ ROWWISE_DGRAD_BACKEND = "CK"
 ROWWISE_DGRAD_TOP_OUT = True
 
 
-def rowwise_fp8_dgrad(grad_2d, weight, weight_fp8, weight_scale_inv, grad_dtype=None, backend=None, top_out=None):
+def rowwise_fp8_dgrad(
+    grad_2d, weight, weight_fp8, weight_scale_inv, grad_dtype=None, backend=None, top_out=None
+):
     """``grad_2d @ weight`` on Turbo's rowwise FP8 GEMM: ``grad_2d`` [T, V] cast with one scale per token
     (row), ``weight_fp8`` [V, H] the weight cast with one scale per column of H
     (:func:`rowwise_fp8_dgrad_weight`). With ``top_out`` each row's largest-magnitude entry is left out of
@@ -2464,7 +2468,12 @@ def _rowwise_scale_shape_template():
     as ``(-1,)`` or ``(-1, 1)``: the layout its rowwise GEMM expects."""
     from primus_turbo.pytorch.ops.quantization import quantize_fp8
 
-    _, s = quantize_fp8(torch.ones(4, 32, device="cuda", dtype=torch.bfloat16), float8_e4m3, ScalingGranularity.ROWWISE, axis=-1)
+    _, s = quantize_fp8(
+        torch.ones(4, 32, device="cuda", dtype=torch.bfloat16),
+        float8_e4m3,
+        ScalingGranularity.ROWWISE,
+        axis=-1,
+    )
     return (-1,) + tuple(s.shape[1:])
 
 
@@ -2477,7 +2486,7 @@ def rowwise_fp8_dgrad_weight(weight, weight_dtype=None):
     return quantize_fp8(weight.detach(), dtype, ScalingGranularity.ROWWISE, axis=-2)
 
 
-# turbo_fp8_output_layer_bwd_impl: which GEMMs of the rowwise backward run where. "turbo_ck" is B13's
+# turbo_fp8_output_layer_bwd_impl: which GEMMs of the rowwise backward run where. "turbo_ck" is the default
 # (Turbo's rowwise GEMM for the dgrad, BF16 wgrad); the two hipBLASLt modes run torch._scaled_mm.
 OUTPUT_BWD_IMPLS = ("turbo_ck", "hipblaslt_topout", "dgrad_hipblaslt_topout")
 
@@ -2506,14 +2515,19 @@ def hipblaslt_fp8_dgrad(cast, weight, weight_fp8_t, weight_scale_inv):
     q, s_t, idx, val = cast
     _pin_tuned_gemms()
     out = torch._scaled_mm(
-        q, weight_fp8_t.t(), scale_a=s_t.view(-1, 1), scale_b=weight_scale_inv.view(1, -1), out_dtype=torch.bfloat16
+        q,
+        weight_fp8_t.t(),
+        scale_a=s_t.view(-1, 1),
+        scale_b=weight_scale_inv.view(1, -1),
+        out_dtype=torch.bfloat16,
     )
     return add_top_rows(out, weight, idx, val)
 
 
-# PRIMUS_OUT_TUNED_GEMMS=1: the output layer's two e4m3 GEMMs (T 16384, V 201088, H 2880) on the hipBLASLt
-# solutions TunableOp found for them (out_layer_tuned.csv beside this file), read once, never tuned in the
-# training; every other GEMM keeps its default solution.
+# PRIMUS_OUT_TUNED_GEMMS=1: the output layer's two e4m3 GEMMs on the hipBLASLt solutions TunableOp found for
+# them at the shapes in out_layer_tuned.csv (beside this file), read once, never tuned in the training. TunableOp
+# is enabled with tuning and recording off: a GEMM is looked up in the file, and every GEMM whose shape is not
+# there runs its default solution, as with TunableOp off.
 _TUNED_READ = False
 
 
@@ -2546,11 +2560,14 @@ def hipblaslt_fp8_wgrad(cast, x_2d, accumulate_into=None, q_t=None):
         q_t = transpose_2d(q)
     x_fp8_t, x_scale_inv = cast_cols_t(x_2d, float8_e4m3, row_scale=s_t)
     out = torch._scaled_mm(
-        q_t, x_fp8_t.t(), scale_a=_ones_scale(q_t.shape[0], q_t.device), scale_b=x_scale_inv.view(1, -1),
+        q_t,
+        x_fp8_t.t(),
+        scale_a=_ones_scale(q_t.shape[0], q_t.device),
+        scale_b=x_scale_inv.view(1, -1),
         out_dtype=torch.bfloat16,  # hipBLASLt's rowwise _scaled_mm refuses FP32 output (ValueError)
     )
     del q_t, x_fp8_t
-    if accumulate_into is None and _TOPADD_ROWS:
+    if accumulate_into is None and _topadd_rows():
         return _add_top_rows_touched(out, x_2d, idx, val)
     if accumulate_into is None:
         accumulate_into = out.float()
@@ -2562,13 +2579,15 @@ def hipblaslt_fp8_wgrad(cast, x_2d, accumulate_into=None, q_t=None):
     return accumulate_into
 
 
-# PRIMUS_OUT_TOPADD_ROWS=1: the label-term correction of dW on the touched rows only. Today the whole [V, H]
-# BF16 GEMM output is converted to FP32, the T label rows are index_added, and the [V, H] result is converted
-# back to BF16 (two [V, H] round trips, ~1.46 ms a micro-batch at V 201088, H 2880). The rows no label touches
-# come back unchanged from a BF16 -> FP32 -> BF16 round trip, so only the touched rows need the FP32 add: the
-# same association (the GEMM's row first, then each label's term), the result bitwise equal. No host sync:
-# the touched rows get one slot each from the sorted labels, without torch.unique's count.
-_TOPADD_ROWS = os.environ.get("PRIMUS_OUT_TOPADD_ROWS", "0") == "1"
+# PRIMUS_OUT_TOPADD_ROWS=1: the label-term correction of dW on the touched rows only. Without it the whole
+# [V, H] BF16 GEMM output is converted to FP32, the T label rows are index_added, and the [V, H] result is
+# converted back to BF16 (two [V, H] round trips). The rows no label touches come back unchanged from a
+# BF16 -> FP32 -> BF16 round trip, so only the touched rows need the FP32 add: the same association (the GEMM's
+# row first, then each label's term), the result bitwise equal. No host sync: the touched rows get one slot each
+# from the sorted labels, without torch.unique's count.
+def _topadd_rows():
+    """PRIMUS_OUT_TOPADD_ROWS, read at the call (a launcher or a config's env block may set it after import)."""
+    return os.environ.get("PRIMUS_OUT_TOPADD_ROWS", "0") == "1"
 
 
 def _add_top_rows_touched(out, x_2d, idx, val):
@@ -2593,7 +2612,7 @@ class _Fp8ForwardRowwiseDgrad(torch.autograd.Function):
     the input and weight gradients run on hipBLASLt's scaled GEMM (:func:`hipblaslt_fp8_dgrad`,
     :func:`hipblaslt_fp8_wgrad`, one top-out cast of the logits gradient shared by both);
     ``dgrad_hipblaslt_topout`` runs the input gradient so and keeps the BF16 weight gradient below.
-    ``turbo_ck`` (the default, B13): logits as :class:`_Fp8ForwardBf16Backward`; the input
+    ``turbo_ck`` (the default): logits as :class:`_Fp8ForwardBf16Backward`; the input
     gradient on Turbo's rowwise FP8 GEMM (:func:`rowwise_fp8_dgrad`, the weight's FP8 copy cached on
     ``layer`` for the step); the weight gradient ``ColumnParallelLinear``'s BF16 one at tensor parallel
     size 1 (the same GEMM calls, so the same bits): ``wgrad_gemm_accum_fp32/fp16`` into ``main_grad``
@@ -3826,7 +3845,7 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
 
     def _delayed_cast(self, track, dtype, like):
         """``(scale, amax_slots, current)`` of a delayed-scale permute cast (track 0: the dispatched tokens,
-        2: the combine gradient), or None for today's cast."""
+        2: the combine gradient), or None for the current-scaling cast."""
         if not self.delayed_permute_cast or dtype is None:
             return None
         from primus.backends.megatron.core.extensions import turbo_fp8_delayed

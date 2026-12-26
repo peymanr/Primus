@@ -5,13 +5,12 @@
 ###############################################################################
 
 """``turbo_fp8_output_layer_ce_fused_topout``: what it refuses, and (on a GPU with Primus-Turbo and TE) that
-the output layer with B14's ``hipblaslt_topout`` backward gives the same loss, dX and dW bit for bit with
+the output layer with the ``hipblaslt_topout`` backward gives the same loss, dX and dW bit for bit with
 the switch on (the cross entropy's backward writing the FP8 top-out cast and its transpose) as off (TE's
 cross-entropy backward, then ``cast_rows_top_out`` and the transpose), with ignored labels and a
 per-token grad_output, at V 8192."""
 import importlib.util
 import os
-import types
 
 import pytest
 
@@ -62,7 +61,9 @@ def test_the_switch_needs_hipblaslt_topout_and_te_cross_entropy(mod, tt):
 def test_the_switch_is_declared_off_by_default():
     import yaml
 
-    path = os.path.join(HERE, "..", "..", "..", "..", "primus", "configs", "modules", "megatron", "primus_turbo.yaml")
+    path = os.path.join(
+        HERE, "..", "..", "..", "..", "primus", "configs", "modules", "megatron", "primus_turbo.yaml"
+    )
     with open(path) as f:
         assert yaml.safe_load(f)["turbo_fp8_output_layer_ce_fused_topout"] is False
 
@@ -86,11 +87,15 @@ def _te_cross_entropies():
     from megatron.core.extensions.transformer_engine import te_parallel_cross_entropy
     from transformer_engine.pytorch.cross_entropy import parallel_cross_entropy
 
-    from primus.backends.megatron.patches.te_patches import cross_entropy_overwrite_patches as ow
+    from primus.backends.megatron.patches.te_patches import (
+        cross_entropy_overwrite_patches as ow,
+    )
 
     out = {"te": te_parallel_cross_entropy}
     if ow.supports_overwrite_input(parallel_cross_entropy):
-        out["te_overwrite_input"] = ow.make_overwrite_input_cross_entropy(te_parallel_cross_entropy, parallel_cross_entropy)
+        out["te_overwrite_input"] = ow.make_overwrite_input_cross_entropy(
+            te_parallel_cross_entropy, parallel_cross_entropy
+        )
     return out
 
 
@@ -100,7 +105,9 @@ def _te_cross_entropies():
 @pytest.mark.parametrize("x_std", [1.0, 4.0])
 def test_switch_on_is_bitwise_the_switch_off(ce_name, fusion, x_std, tt, monkeypatch):
     import torch
-    from megatron.core.num_microbatches_calculator import destroy_num_microbatches_calculator
+    from megatron.core.num_microbatches_calculator import (
+        destroy_num_microbatches_calculator,
+    )
 
     from primus.backends.megatron.core.extensions import ce_fused_topout as cft
 
@@ -116,14 +123,29 @@ def test_switch_on_is_bitwise_the_switch_off(ce_name, fusion, x_std, tt, monkeyp
 
     def build(on):
         pt, TC = tt._gpu_setup(micro_batches, monkeypatch, turbo_fp8_output_layer_ce_fused_topout=on, **base)
-        config = TC(num_layers=1, hidden_size=hidden, num_attention_heads=8, fp8="hybrid", fp8_recipe="tensorwise",
-                    bf16=True, params_dtype=torch.bfloat16, gradient_accumulation_fusion=fusion)
-        layer = pt.PrimusTurboOutputLayer(hidden, vocab, config=config, init_method=lambda w: torch.nn.init.normal_(w, std=0.02),
-                                          bias=False, skip_bias_add=False, gather_output=False).cuda()
+        config = TC(
+            num_layers=1,
+            hidden_size=hidden,
+            num_attention_heads=8,
+            fp8="hybrid",
+            fp8_recipe="tensorwise",
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            gradient_accumulation_fusion=fusion,
+        )
+        layer = pt.PrimusTurboOutputLayer(
+            hidden,
+            vocab,
+            config=config,
+            init_method=lambda w: torch.nn.init.normal_(w, std=0.02),
+            bias=False,
+            skip_bias_add=False,
+            gather_output=False,
+        ).cuda()
         assert layer.ce_fused_topout is on
         return layer
 
-    # B14's dW adds the label rows with index_add_, whose atomics leave the order of equal indices open:
+    # the hipblaslt_topout dW adds the label rows with index_add_, whose atomics leave the order of equal indices open:
     # compare under torch's deterministic algorithms so the switch-off path is reproducible
     torch.use_deterministic_algorithms(True, warn_only=True)
     request_cleanup = lambda: torch.use_deterministic_algorithms(False)  # noqa: E731
@@ -131,11 +153,16 @@ def test_switch_on_is_bitwise_the_switch_off(ce_name, fusion, x_std, tt, monkeyp
     with torch.no_grad():
         layers["on"].weight.copy_(layers["off"].weight)
     gen = torch.Generator(device="cuda").manual_seed(0)
-    xs = [torch.randn(seq, batch, hidden, device="cuda", generator=gen).bfloat16() * x_std for _ in range(micro_batches)]
+    xs = [
+        torch.randn(seq, batch, hidden, device="cuda", generator=gen).bfloat16() * x_std
+        for _ in range(micro_batches)
+    ]
     ys = [torch.randint(0, vocab, (seq, batch), device="cuda", generator=gen) for _ in range(micro_batches)]
     for y in ys:
         y[:3, 0] = -100  # ignored labels
-    masks = [(torch.rand(seq, batch, device="cuda", generator=gen) > 0.1).float() for _ in range(micro_batches)]
+    masks = [
+        (torch.rand(seq, batch, device="cuda", generator=gen) > 0.1).float() for _ in range(micro_batches)
+    ]
     got = {}
     for name, layer in layers.items():
         ce = fused if name == "on" else original
@@ -156,7 +183,9 @@ def test_switch_on_is_bitwise_the_switch_off(ce_name, fusion, x_std, tt, monkeyp
         got[name] = (losses, dxs, (w.main_grad if fusion else w.grad).clone())
 
     def same(a, b):
-        return a.shape == b.shape and torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+        return a.shape == b.shape and torch.equal(
+            a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
+        )
 
     assert cft.bitwise_check._results.get(("turbo_fp8_output_layer_ce_fused_topout", vocab)) is True
     for i in range(micro_batches):
@@ -195,4 +224,6 @@ def test_the_kernel_outputs_are_bitwise_the_switch_off_chain():
     as_bytes = lambda t: t.contiguous().view(torch.uint8)  # noqa: E731
     assert torch.equal(loss.view(torch.int32), loss_ref.detach().reshape(-1).view(torch.int32))
     assert torch.equal(as_bytes(fq), as_bytes(q)) and torch.equal(as_bytes(fqt), as_bytes(qt))
-    assert torch.equal(fs, s) and torch.equal(fi, i) and torch.equal(fv.view(torch.int32), v.view(torch.int32))
+    assert (
+        torch.equal(fs, s) and torch.equal(fi, i) and torch.equal(fv.view(torch.int32), v.view(torch.int32))
+    )

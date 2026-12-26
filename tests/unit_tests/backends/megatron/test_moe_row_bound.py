@@ -71,20 +71,54 @@ def _chain(bounded, idx, probs, x, gy, fp8, y_seed=2, ahead=False, fused_cast=Fa
     xi, pi = x.clone().requires_grad_(), probs.clone().requires_grad_()
     if bounded:
         permuted, rmap, tpe, bound, pprobs = row_bounded_permute(
-            xi, idx, pi, num_local_experts=E_LOC, num_topk=TOPK, pad_multiple=PAD, num_permuted_tokens=-1,
-            quantize_dtype=q, preprocessed=_ahead(idx) if ahead else None, fused_cast=fused_cast)
+            xi,
+            idx,
+            pi,
+            num_local_experts=E_LOC,
+            num_topk=TOPK,
+            pad_multiple=PAD,
+            num_permuted_tokens=-1,
+            quantize_dtype=q,
+            preprocessed=_ahead(idx) if ahead else None,
+            fused_cast=fused_cast,
+        )
     else:
         permuted, rmap, tpe, _, _, pprobs = turbo.ops.moe_permute(
-            xi, topk_indices=idx, num_local_experts=E_LOC, num_topk=TOPK, pad_multiple=PAD, num_permuted_tokens=-1,
-            probs=pi, probs_layout="topk", backend=BackendType.TURBO, quantize_dtype=q)
+            xi,
+            topk_indices=idx,
+            num_local_experts=E_LOC,
+            num_topk=TOPK,
+            pad_multiple=PAD,
+            num_permuted_tokens=-1,
+            probs=pi,
+            probs_layout="topk",
+            backend=BackendType.TURBO,
+            quantize_dtype=q,
+        )
     g = torch.Generator(device="cuda").manual_seed(y_seed)
     y = torch.randn(permuted.shape[0], H, dtype=torch.bfloat16, device="cuda", generator=g).requires_grad_()
     if bounded:
-        out = row_bounded_unpermute(y, rmap, bound, restore_shape=x.shape, num_local_experts=E_LOC, num_topk=TOPK,
-                                    pad_multiple=PAD, grad_quantize_dtype=gq, fused_cast=fused_cast)
+        out = row_bounded_unpermute(
+            y,
+            rmap,
+            bound,
+            restore_shape=x.shape,
+            num_local_experts=E_LOC,
+            num_topk=TOPK,
+            pad_multiple=PAD,
+            grad_quantize_dtype=gq,
+            fused_cast=fused_cast,
+        )
     else:
-        out = turbo.ops.moe_unpermute(y, rmap, restore_shape=x.shape, num_local_experts=E_LOC, pad_multiple=PAD,
-                                      backend=BackendType.TURBO, grad_quantize_dtype=gq)[0]
+        out = turbo.ops.moe_unpermute(
+            y,
+            rmap,
+            restore_shape=x.shape,
+            num_local_experts=E_LOC,
+            pad_multiple=PAD,
+            backend=BackendType.TURBO,
+            grad_quantize_dtype=gq,
+        )[0]
     (gperm,) = torch.autograd.grad(out, y, gy)
     gp_in = torch.randn(permuted.shape[0], H, dtype=torch.bfloat16, device="cuda", generator=g)
     gpp = torch.randn(permuted.shape[0], device="cuda", generator=g)
@@ -124,7 +158,7 @@ def test_all_rows_received():
 
 @pytest.mark.parametrize("fp8", [True, False])
 def test_preprocessed_ahead_bit_identical(fp8):
-    # the count from the side stream (no sync of the current stream) against the B1 path's .item()
+    # the count from the side stream (no sync of the current stream) against the host-sync path's .item()
     worst, recv = 1024, 389
     idx, probs, x, gy = _inputs(worst, recv, 0.0)
     ref = _chain(True, idx, probs, x, gy, fp8)
@@ -155,7 +189,7 @@ def test_fused_permute_cast_bit_identical(recv, tail):
         assert torch.equal(_bits(new[k][:recv]), _bits(ref[k][:recv])), k
 
 
-# ---- turbo_fp8_delayed_scaling on the fused permute cast (B10) ----
+# ---- turbo_fp8_delayed_scaling on the fused permute cast ----
 
 
 def _delayed_chain(idx, probs, x, gy, sx, sg, cur):
@@ -163,13 +197,31 @@ def _delayed_chain(idx, probs, x, gy, sx, sg, cur):
     slots = torch.zeros(2, 256, device="cuda")
     xi, pi = x.clone().requires_grad_(), probs.clone().requires_grad_()
     permuted, rmap, tpe, bound, pprobs = row_bounded_permute(
-        xi, idx, pi, num_local_experts=E_LOC, num_topk=TOPK, pad_multiple=PAD, num_permuted_tokens=-1,
-        quantize_dtype=torch.float8_e4m3fn, fused_cast=True, delayed=(sx, slots[0], cur))
+        xi,
+        idx,
+        pi,
+        num_local_experts=E_LOC,
+        num_topk=TOPK,
+        pad_multiple=PAD,
+        num_permuted_tokens=-1,
+        quantize_dtype=torch.float8_e4m3fn,
+        fused_cast=True,
+        delayed=(sx, slots[0], cur),
+    )
     g = torch.Generator(device="cuda").manual_seed(2)
     y = torch.randn(permuted.shape[0], H, dtype=torch.bfloat16, device="cuda", generator=g).requires_grad_()
-    out = row_bounded_unpermute(y, rmap, bound, restore_shape=x.shape, num_local_experts=E_LOC, num_topk=TOPK,
-                                pad_multiple=PAD, grad_quantize_dtype=torch.float8_e5m2, fused_cast=True,
-                                delayed=(sg, slots[1], cur))
+    out = row_bounded_unpermute(
+        y,
+        rmap,
+        bound,
+        restore_shape=x.shape,
+        num_local_experts=E_LOC,
+        num_topk=TOPK,
+        pad_multiple=PAD,
+        grad_quantize_dtype=torch.float8_e5m2,
+        fused_cast=True,
+        delayed=(sg, slots[1], cur),
+    )
     (gperm,) = torch.autograd.grad(out, y, gy)
     return permuted, gperm, slots.amax(-1)
 
@@ -189,7 +241,10 @@ def test_delayed_permute_cast_bitwise_at_current_scale(recv):
     assert torch.equal(perm._scale_inv.reshape(1), ref["permuted"]._scale_inv.reshape(1))
     assert torch.equal(gperm._scale_inv.reshape(1), ref["gperm"]._scale_inv.reshape(1))
     # the first step (no scale held): today's cast, its amax recorded
-    perm0, gperm0, amax0 = _delayed_chain(idx, probs, x, gy, torch.ones(1, device="cuda"),
-                                          torch.ones(1, device="cuda"), True)
-    assert torch.equal(_bits(perm0), _bits(ref["permuted"])) and torch.equal(_bits(gperm0), _bits(ref["gperm"]))
+    perm0, gperm0, amax0 = _delayed_chain(
+        idx, probs, x, gy, torch.ones(1, device="cuda"), torch.ones(1, device="cuda"), True
+    )
+    assert torch.equal(_bits(perm0), _bits(ref["permuted"])) and torch.equal(
+        _bits(gperm0), _bits(ref["gperm"])
+    )
     assert torch.equal(amax, want) and torch.equal(amax0, want)

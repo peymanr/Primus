@@ -19,7 +19,7 @@ for N micro-batches: F0 | (F1,B0) ... (F(N-1),B(N-2)) | B(N-1).
 
 Every layer pass and every wgrad is the same call on the same inputs; each ``main_grad`` still gets
 micro-batch N-2's wgrad before N-1's, and every forward of a module still sees micro-batch 0 first.
-So the loss and every ``main_grad`` are those of today's schedule, bit for bit.
+So the loss and every ``main_grad`` are those of Megatron's schedule, bit for bit.
 
 The runners below are Megatron's ``TransformerModelChunkSchedulePlan.run``,
 ``TransformerLayerSchedulePlan.run`` and ``combined_forward_backward_step`` for PP1 (no FSDP, no
@@ -29,11 +29,17 @@ P2P callbacks), with the resume point and the held wgrads added.
 import contextlib
 
 import torch
-from megatron.core.pipeline_parallel.utils import ScheduleNode, get_comp_stream, set_streams
+from megatron.core.pipeline_parallel.utils import (
+    ScheduleNode,
+    get_comp_stream,
+    set_streams,
+)
 from megatron.core.utils import get_attr_wrapped_model, nvtx_range_pop, nvtx_range_push
 
 
-def _run_layer(f_layer, b_layer, f_input=None, b_grad=None, is_last_layer_in_bwd=False, hold_dw=False, pending_dw=None):
+def _run_layer(
+    f_layer, b_layer, f_input=None, b_grad=None, is_last_layer_in_bwd=False, hold_dw=False, pending_dw=None
+):
     """``TransformerLayerSchedulePlan.run``, with two additions.
 
     ``hold_dw``: do not run ``b_layer.mlp.backward_dw``; return the node so it can run later.
@@ -120,11 +126,14 @@ def _run_chunk(f_plan, b_plan, b_grad=None, f_input=None, f_start=0, hold_below=
     def backward_args(i):
         index = b_plan.num_layers() - 1  # the layer pop_layer() returns
         pending = held.pop(index, None) if run_held is not None else None
-        return dict(
-            is_last_layer_in_bwd=(i == b_num_layers - 1),
-            hold_dw=index < hold_below,
-            pending_dw=None if pending is None else (lambda: run_held(pending)),
-        ), index
+        return (
+            dict(
+                is_last_layer_in_bwd=(i == b_num_layers - 1),
+                hold_dw=index < hold_below,
+                pending_dw=None if pending is None else (lambda: run_held(pending)),
+            ),
+            index,
+        )
 
     b_layer = None
     for i in range(overlapped):
@@ -184,15 +193,24 @@ def _check_plan(plan):
 
     assert type(plan).run is TransformerModelChunkSchedulePlan.run, f"{type(plan).__name__} has its own run()"
     for i in range(plan.num_layers()):
-        assert type(plan.get_layer(i)).run is TransformerLayerSchedulePlan.run, (
-            f"layer {i}: {type(plan.get_layer(i)).__name__} has its own run()"
-        )
+        assert (
+            type(plan.get_layer(i)).run is TransformerLayerSchedulePlan.run
+        ), f"layer {i}: {type(plan.get_layer(i)).__name__} has its own run()"
 
 
 class _Step:
     """What ``combined_forward_backward_step`` does around the chunk runner, at PP1."""
 
-    def __init__(self, forward_step_func, data_iterator, model, num_microbatches, forward_data_store, config, collect_non_loss_data):
+    def __init__(
+        self,
+        forward_step_func,
+        data_iterator,
+        model,
+        num_microbatches,
+        forward_data_store,
+        config,
+        collect_non_loss_data,
+    ):
         self.forward_step_func = forward_step_func
         self.data_iterator = data_iterator
         self.model = model
@@ -207,7 +225,7 @@ class _Step:
         return contextlib.nullcontext()
 
     def run_context(self):
-        """What today's ``combined_forward_backward_step`` enters around the chunk runner: its
+        """What Megatron's ``combined_forward_backward_step`` enters around the chunk runner: its
         ``with context_manager and outer_fp8_context`` enters the delayed-FP8 context only."""
         from megatron.core.enums import Fp8Recipe
         from megatron.core.fp8_utils import get_fp8_context
@@ -222,7 +240,7 @@ class _Step:
         set_current_microbatch(self.model, microbatch)
 
     def start_timer(self):
-        # Stopped by forward_step_calc_loss, as today.
+        # Stopped by forward_step_calc_loss, as in Megatron's schedule.
         if self.config.timers is not None:
             self.config.timers("forward-compute", log_level=2).start()
 
@@ -276,7 +294,9 @@ class _Step:
     def run(self, f, b_output_tensor, **chunk_kwargs):
         """One call of the chunk runner: forward ``f = (microbatch, plan, loss_func)`` or None,
         backward of ``b_output_tensor`` or None. Returns the forward's output tensor and tokens."""
-        from megatron.core.pipeline_parallel.combined_1f1b import _release_tensor_storage
+        from megatron.core.pipeline_parallel.combined_1f1b import (
+            _release_tensor_storage,
+        )
 
         b_plan, b_grad, release = self.backward_input(b_output_tensor)
         f_plan = None
@@ -344,12 +364,22 @@ def combined_1f1b_edges_schedule(
     ``tail_layers``: how many of the pair (F(N-1),B(N-2))'s last-run layers hold their ``mlp``
     wgrad; ``None`` = all of them.
     """
-    from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import find_megatron_fsdp
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import (
+        find_megatron_fsdp,
+    )
 
     assert find_megatron_fsdp(model) is None, "combined-1F1B edges do not support Megatron FSDP"
     assert input_tensor is None and output_tensor_grad is None
     set_streams(high_priority=config.high_priority_a2a_comm_stream)
-    step = _Step(forward_step_func, data_iterator, model, num_microbatches, forward_data_store, config, collect_non_loss_data)
+    step = _Step(
+        forward_step_func,
+        data_iterator,
+        model,
+        num_microbatches,
+        forward_data_store,
+        config,
+        collect_non_loss_data,
+    )
     n = num_microbatches
     head = head_layers if n >= 2 else 0
     hold = (10**9 if tail_layers is None else tail_layers) if n >= 2 else 0

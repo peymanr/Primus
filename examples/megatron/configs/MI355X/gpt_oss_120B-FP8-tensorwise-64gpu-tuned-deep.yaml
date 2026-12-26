@@ -1,46 +1,21 @@
-# gpt_oss_120B-FP8-tensorwise-64gpu-tuned, as the Deep campaign gpt-oss-120b-deep-20261222-153652-f66f left it: its operating point (configs/w45_m63_fold_i40.json)
-# measured in the final: 3,329 ms per step, 65.0 % MFU against the start's 4,172 ms, 51.8 % MFU.
-# Each setting and the move it realizes:
-#   GPU_MAX_HW_QUEUES (env): M18: eight hardware queues (GPU_MAX_HW_QUEUES=8)
-#   NCCL_MAX_CTAS (env): M21: 16 RCCL CTAs for every communicator (NCCL_MIN_CTAS=NCCL_MAX_CTAS=16, NCCL_MIN/MAX_NCHANNELS=16)
-#   NCCL_MAX_NCHANNELS (env): M21: 16 RCCL CTAs for every communicator (NCCL_MIN_CTAS=NCCL_MAX_CTAS=16, NCCL_MIN/MAX_NCHANNELS=16)
-#   NCCL_MIN_CTAS (env): M21: 16 RCCL CTAs for every communicator (NCCL_MIN_CTAS=NCCL_MAX_CTAS=16, NCCL_MIN/MAX_NCHANNELS=16)
-#   NCCL_MIN_NCHANNELS (env): M21: 16 RCCL CTAs for every communicator (NCCL_MIN_CTAS=NCCL_MAX_CTAS=16, NCCL_MIN/MAX_NCHANNELS=16)
-#   PRIMUS_EGR_FOLD_SCALE (env): M61: fold the tail's 18 large bf16 scalar multiplies (~570 us each, the expert gradients scaled before th
-#   PRIMUS_OUT_TOPADD_ROWS (env): M62: output layer dW label-term correction on the touched rows only (PRIMUS_OUT_TOPADD_ROWS=1)
-#   PRIMUS_OUT_TUNED_GEMMS (env): M63: output layer's e4m3 dgrad and wgrad on E76's TunableOp hipBLASLt solutions, pinned from a csv (PRIMU
-#   combined_1f1b_head_prefix_layers: M42: breadth-first head and tail of the combined-1F1B step: the first two forwards and the last two backw
-#   combined_1f1b_tail_defer_wgrad: M42: breadth-first head and tail of the combined-1F1B step: the first two forwards and the last two backw
-#   create_attention_mask_in_dataloader: M4: no attention mask from the dataloader
-#   cuda_graph_impl: M19: CUDA graph of the attention block (cuda_graph_impl local, cuda_graph_modules attn)
-#   cuda_graph_modules: M19: CUDA graph of the attention block (cuda_graph_impl local, cuda_graph_modules attn)
-#   decoder_first_pipeline_num_layers: M1: PP 1 (no pipeline)
-#   defer_output_wgrad_compute: M1: PP 1 (no pipeline)
-#   early_expert_param_gather: M1: PP 1 (no pipeline)
-#   expert_fp8_gather_release_u8: M5: release the 8-bit expert gather buffers
-#   expert_grad_reduce_fp8: M7: FP8 expert gradient reduce-scatter
-#   grad_accum_group: M57: grad_accum_group K: the DDP hook holds K-1 micro-batch gradients per parameter and adds K in one Tri
-#   micro_batch_size: M11: micro-batch 4 and no recompute at PP1
-#   moe_router_bwd_bf16: M3: BF16 router backward
-#   moe_router_grad_merge: M27: open the fused residual norm and router grad merge on the combined-1F1B path (reader bwdadds)
-#   overlap_moe_expert_parallel_comm: M10: EP dispatch/combine overlapped across micro-batches (combined 1F1B)
-#   pipeline_forward_prefix_layers: M1: PP 1 (no pipeline)
-#   pipeline_model_parallel_size: M1: PP 1 (no pipeline)
-#   recompute_granularity: M11: micro-batch 4 and no recompute at PP1
-#   recompute_method: M11: micro-batch 4 and no recompute at PP1
-#   recompute_num_layers: M11: micro-batch 4 and no recompute at PP1
-#   turbo_deepep_num_cu: M14: DeepEP on 64 CUs (turbo_deepep_num_cu 64) under the combined-1F1B overlap
-#   turbo_fp8_amax_history_len: M51: delayed-scale FP8 tensorwise casts for the dense linears and the routed path (scale from the previou
-#   turbo_fp8_delayed_scaling: M51: delayed-scale FP8 tensorwise casts for the dense linears and the routed path (scale from the previou
-#   turbo_fp8_output_layer_bwd_impl: M58: output layer backward wholly in FP8 top-out on hipBLASLt (dgrad and wgrad e4m3, B14's turbo_fp8_outp
-#   turbo_fp8_output_layer_bwd_rowwise: M58: output layer backward wholly in FP8 top-out on hipBLASLt (dgrad and wgrad e4m3, B14's turbo_fp8_outp
-#   turbo_fp8_output_layer_ce_fused_topout: M58: output layer backward wholly in FP8 top-out on hipBLASLt (dgrad and wgrad e4m3, B14's turbo_fp8_outp
-#   turbo_fp8_output_layer_fwd_only: M41: Output layer with an FP8 forward and a BF16 backward (the logit gradient's dgrad and wgrad in BF16):
-#   turbo_fused_grouped_gemm_delay_wgrad: M30: defer the fused grouped expert MLP's weight gradients to the schedule's mlp.backward_dw on the combi
-#   turbo_gemm_wgrad_accum_fusion: M26: dense FP8 wgrad accumulated in the GEMM epilogue (turbo_gemm_wgrad_accum_fusion true)
-#   turbo_sync_free_moe_stage: M8: sync-free MoE stage 2
+# GPT-OSS-120B FP8 tensorwise on 64 MI355X (8 nodes), at the operating point measured at 3,329 ms per step
+# (65.0 % MFU against the BF16 dense peak), against 4,172 ms for the tuned config it extends; the loss stays within
+# the tuned config's seed-to-seed spread over 100 iterations. On top of the tuned config:
+# - layout: pipeline-parallel size 1 (no recompute, micro-batch 4) with the combined-1F1B MoE overlap, DeepEP on
+#   64 CUs, the breadth-first head and tail of that schedule (combined_1f1b_head_prefix_layers,
+#   combined_1f1b_tail_defer_wgrad) and the attention block captured as a CUDA graph;
+# - sync-free MoE stage 2 on the received rows, the expert wgrad deferred to backward_dw, the fused residual norm
+#   with the router-gradient merge, a BF16 router backward, the 8-bit expert gather buffers released between uses
+#   and the expert gradients reduce-scattered in FP8 (PRIMUS_EGR_FOLD_SCALE folds their scaling into the cast);
+# - FP8 casts with delayed scales on the Turbo dense linears, the dense wgrad accumulated in the GEMM epilogue and
+#   grad_accum_group 2;
+# - the output layer in FP8 (forward, and the backward on hipBLASLt with each token's label entry kept exact),
+#   the cross entropy writing that backward's FP8 rows (PRIMUS_OUT_TOPADD_ROWS, PRIMUS_OUT_TUNED_GEMMS);
+# - eight hardware queues and 16 RCCL channels per communicator.
+# Several options change numerics (FP8 casts, the FP8 output layer); see each option's entry in
+# docs/03-configuration-reference/megatron-parameters.md and environment-variables.md.
 extends:
-- gpt_oss_120B-FP8-tensorwise-64gpu-tuned.yaml
+  - gpt_oss_120B-FP8-tensorwise-64gpu-tuned.yaml
 env:
   GPU_MAX_HW_QUEUES: '8'
   NCCL_MAX_CTAS: '16'

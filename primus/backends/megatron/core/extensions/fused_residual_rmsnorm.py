@@ -61,8 +61,13 @@ for a stored-``y`` A/B vs TTT 77.90. Do not ``mark_non_differentiable(y)``.
 Safety
 ------
 * Both gates default off; A/B is always reproducible.
-* On any exception in the fused path the patch reverts permanently and the
-  rest of the run uses the original Megatron forward.
+* On any exception in the fused layer forward the patch reverts permanently and
+  the rest of the run uses the original Megatron forward.
+* The combined-1F1B ``pre_dispatch`` has no such fallback: by the time it could
+  fail it has run attention and the router, and running Megatron's path again
+  would repeat them with their side effects. ``_c1f1b_can_fuse`` routes every
+  unsupported layer to Megatron's path before anything runs; an exception after
+  that is raised.
 * V2 keeps the original mlp_bda when the next consumer cannot fuse (e.g.
   final_layernorm is not a PrimusTurboRMSNorm, or the next layer doesn't
   pass ``_can_fuse``), so partial coverage degrades gracefully.
@@ -338,7 +343,9 @@ def install() -> bool:
 # ---------------------------------------------------------------------------
 def _install_c1f1b_callables() -> None:
     try:
-        from megatron.core.models.common import fine_grained_callables as common_callables
+        from megatron.core.models.common import (
+            fine_grained_callables as common_callables,
+        )
         from megatron.core.models.gpt import fine_grained_callables as gpt_callables
     except ImportError as exc:
         _log(f"combined-1F1B callables not importable: {exc}; that path stays unfused")

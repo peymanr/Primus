@@ -15,7 +15,6 @@ the held wgrads are Megatron's expert ``backward_dw``.
 """
 
 import os
-from contextlib import nullcontext
 from functools import partial
 from types import SimpleNamespace
 
@@ -63,7 +62,10 @@ def _keep_inputs(monkeypatch_or_none=None):
 
 def _build(delay_wgrad):
     _keep_inputs()
-    from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+    from megatron.core.distributed import (
+        DistributedDataParallel,
+        DistributedDataParallelConfig,
+    )
     from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
     from megatron.core.models.gpt.gpt_model import GPTModel
     from megatron.core.transformer.enums import AttnBackend
@@ -143,7 +145,9 @@ class _GradReady:
     """Records, per parameter, the counted (is_last_microbatch) grad-ready calls and main_grad then."""
 
     def __init__(self, monkeypatch):
-        from megatron.core.distributed.param_and_grad_buffer import _ParamAndGradBucketGroup
+        from megatron.core.distributed.param_and_grad_buffer import (
+            _ParamAndGradBucketGroup,
+        )
 
         self.counted = {}
         original = _ParamAndGradBucketGroup.register_grad_ready
@@ -201,7 +205,9 @@ def _assert_same(ref, new, label):
 
 @pytest.mark.parametrize("delay_wgrad", [False, True])
 def test_edges_bitwise(single_rank, monkeypatch, delay_wgrad):
-    from megatron.core.pipeline_parallel.combined_1f1b import combined_1f1b_schedule_for_no_pipelining as today
+    from megatron.core.pipeline_parallel.combined_1f1b import (
+        combined_1f1b_schedule_for_no_pipelining as today,
+    )
 
     from primus.backends.megatron.core.pipeline_parallel.combined_1f1b_edges import (
         combined_1f1b_edges_schedule as edges,
@@ -232,9 +238,9 @@ def test_edges_bitwise(single_rank, monkeypatch, delay_wgrad):
         for name, p in params.items():
             calls = recorder.counted.get(p, [])
             assert len(calls) == 1, f"{label}: {name} counted {len(calls)} times"
-            assert torch.equal(_bits(calls[0]), _bits(new[1][name])), (
-                f"{label}: {name} was counted before its last wgrad"
-            )
+            assert torch.equal(
+                _bits(calls[0]), _bits(new[1][name])
+            ), f"{label}: {name} was counted before its last wgrad"
     # Two micro-batches: the head and the tail meet in the one pair.
     ref2 = _step(model, config, today, 2, init)
     _assert_same(ref2, _step(model, config, partial(edges, head_layers=2, tail_layers=None), 2, init), "n=2")
@@ -245,7 +251,9 @@ def test_tail_holds_and_runs_in_last_backward(single_rank, monkeypatch):
     layer's mlp backward, under no_sync."""
     from megatron.core.models.common.utils import TransformerLayerNode
 
-    from primus.backends.megatron.core.pipeline_parallel import combined_1f1b_edges as mod
+    from primus.backends.megatron.core.pipeline_parallel import (
+        combined_1f1b_edges as mod,
+    )
 
     model, config = _build(True)
     init = [p.detach().clone() for p in model.parameters()]
@@ -259,7 +267,9 @@ def test_tail_holds_and_runs_in_last_backward(single_rank, monkeypatch):
 
     def backward_dw(self):
         if self.name == "mlp":
-            in_sync = all(g.is_last_microbatch for g in model.bucket_groups + model.expert_parallel_bucket_groups)
+            in_sync = all(
+                g.is_last_microbatch for g in model.bucket_groups + model.expert_parallel_bucket_groups
+            )
             events.append(("dw", id(self), in_sync))
         return orig_dw(self)
 

@@ -19,7 +19,7 @@ No BF16 dY is written. The FP8 tensors go to the layer through a :class:`CeTopOu
 attaches to its logits; the gradient autograd passes between the two is an expanded zero, never read.
 
 The first call per vocabulary size compares loss and the five outputs with the configured cross entropy
-(the path the switch replaces) followed by B14's cast and transpose, on the leading positions of the real
+(the path the switch replaces) followed by the ``hipblaslt_topout`` backward's cast and transpose, on the leading positions of the real
 logits and as many wide random rows with one ignored label (``bitwise_check``); on a mismatch the run
 keeps that path (the layer then gets dY in BF16, as with the switch off). Only TP=1, contiguous BF16
 logits from the layer, outside CUDA-graph capture, take this path.
@@ -32,8 +32,8 @@ from torch.autograd.function import once_differentiable
 from primus.backends.megatron.core.fusions import bitwise_check
 
 from ._triton.output_rowwise_dgrad import (
-    ce_backward_top_out,
     cast_rows_top_out,
+    ce_backward_top_out,
     transpose_2d,
 )
 
@@ -58,24 +58,38 @@ def _fp8_dtype():
 
 
 def _loss_and_stats(logits_2d, labels_1d):
-    from primus.backends.megatron.patches.te_patches import cross_entropy_deferred_patches as cedp
+    from primus.backends.megatron.patches.te_patches import (
+        cross_entropy_deferred_patches as cedp,
+    )
 
     rows, vocab = logits_2d.shape
     stats = torch.empty((rows, 2), dtype=torch.float32, device=logits_2d.device)
     loss = torch.empty(rows, dtype=torch.float32, device=logits_2d.device)
     with torch.cuda.device(logits_2d.device):
         cedp._loss_stats_kernel[(rows,)](
-            logits_2d, labels_1d, stats, loss, vocab, IGNORE_INDEX,
-            min(cedp.MAX_BLOCK, triton.next_power_of_2(vocab)), num_warps=cedp.NUM_WARPS,
+            logits_2d,
+            labels_1d,
+            stats,
+            loss,
+            vocab,
+            IGNORE_INDEX,
+            min(cedp.MAX_BLOCK, triton.next_power_of_2(vocab)),
+            num_warps=cedp.NUM_WARPS,
         )
     return loss, stats
 
 
 def _fused_cast(logits_2d, labels_1d, stats, grad_output):
-    """(q, scale_inv, index, value), q^T: B16's kernel with its default launch settings."""
+    """(q, scale_inv, index, value), q^T: the fused cross-entropy kernel with its default launch settings."""
     with torch.cuda.device(logits_2d.device):
         q, q_t, scale_inv, idx, val = ce_backward_top_out(
-            logits_2d, labels_1d, stats[:, 0], stats[:, 1], grad_output, _fp8_dtype(), transpose=True,
+            logits_2d,
+            labels_1d,
+            stats[:, 0],
+            stats[:, 1],
+            grad_output,
+            _fp8_dtype(),
+            transpose=True,
             ignore_index=IGNORE_INDEX,
         )
     return (q, scale_inv, idx, val), q_t

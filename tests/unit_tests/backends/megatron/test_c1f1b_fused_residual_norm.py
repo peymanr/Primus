@@ -13,7 +13,6 @@ for the post-MLP add) and every gradient (layer input, both norm weights, router
 attention weights) agree within bf16 rounding of the fused add (relative L2 <= 1e-2).
 """
 
-import os
 import socket
 from types import SimpleNamespace
 
@@ -117,7 +116,9 @@ def install_patches():
         fused_residual_rmsnorm,
         router_grad_merge,
     )
-    from primus.backends.megatron.patches.moe_patches import router_bwd_bf16_patches as rb
+    from primus.backends.megatron.patches.moe_patches import (
+        router_bwd_bf16_patches as rb,
+    )
 
     fn = moe_utils.RouterGatingLinearFunction
     if not getattr(fn, "_primus_router_bwd_bf16_patched", False):
@@ -167,7 +168,9 @@ def run_unit(layer, callable_, x, grads=None, route=None):
     residual = node.before_detached[0]
     if grads is None:
         g = torch.Generator(device="cuda").manual_seed(7)
-        grads = [torch.randn(t.shape, device="cuda", dtype=t.dtype, generator=g) for t in (tokens, probs, residual)]
+        grads = [
+            torch.randn(t.shape, device="cuda", dtype=t.dtype, generator=g) for t in (tokens, probs, residual)
+        ]
     torch.autograd.backward([tokens, probs, residual], grads)
     out = dict(tokens=tokens.detach(), probs=probs.detach(), residual=residual.detach(), dx=xi.grad)
     for name, p in layer.named_parameters():
@@ -205,10 +208,14 @@ def patched():
         (fused_residual_rmsnorm, ("_INSTALLED",)),
     ]
     missing = object()
-    saved = {(owner, name): vars(owner).get(name, missing) for owner, names in patched_attrs for name in names}
-    saved_state = {name: dict(getattr(router_grad_merge, name)) for name in ("_ORIGINALS", "_STATE", "_STATS")}
-    saved_env = os.environ.get("PRIMUS_FUSED_RESIDUAL_NORM")
-    os.environ["PRIMUS_FUSED_RESIDUAL_NORM"] = "1"
+    saved = {
+        (owner, name): vars(owner).get(name, missing) for owner, names in patched_attrs for name in names
+    }
+    saved_state = {
+        name: dict(getattr(router_grad_merge, name)) for name in ("_ORIGINALS", "_STATE", "_STATS")
+    }
+    env = pytest.MonkeyPatch()  # module-scoped fixture: its own MonkeyPatch, undone below
+    env.setenv("PRIMUS_FUSED_RESIDUAL_NORM", "1")
     try:
         init_single_rank()
         install_patches()
@@ -223,10 +230,7 @@ def patched():
         for name, value in saved_state.items():
             getattr(router_grad_merge, name).clear()
             getattr(router_grad_merge, name).update(value)
-        if saved_env is None:
-            os.environ.pop("PRIMUS_FUSED_RESIDUAL_NORM")
-        else:
-            os.environ["PRIMUS_FUSED_RESIDUAL_NORM"] = saved_env
+        env.undo()
 
 
 def test_fused_pre_dispatch_matches_today(patched):
@@ -268,7 +272,9 @@ def test_layers_outside_the_guards_keep_megatron_callable(patched):
 def test_join_allows_attention_only_local_graphs():
     from megatron.core.transformer.enums import CudaGraphModule
 
-    from primus.backends.megatron.core.extensions.router_grad_merge import _graphs_allow_join
+    from primus.backends.megatron.core.extensions.router_grad_merge import (
+        _graphs_allow_join,
+    )
 
     attn_local = SimpleNamespace(cuda_graph_impl="local", cuda_graph_modules=[CudaGraphModule.attn])
     assert _graphs_allow_join(attn_local, attn_graph_ok=True)

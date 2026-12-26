@@ -105,8 +105,9 @@ def test_fp8_data_bitwise_given_scale():
         x = torch.randn(*shape, device="cuda", dtype=torch.bfloat16) * 5
         q0, si0 = quantize_fp8(x, E4M3, ScalingGranularity.TENSORWISE)
         amax = torch.zeros(1, device="cuda")
-        q1, si1 = quantize_fp8(x, E4M3, ScalingGranularity.TENSORWISE, scale=_scale(x, E4M3).reshape(1),
-                               amax_out=amax)
+        q1, si1 = quantize_fp8(
+            x, E4M3, ScalingGranularity.TENSORWISE, scale=_scale(x, E4M3).reshape(1), amax_out=amax
+        )
         assert torch.equal(q0.view(torch.uint8), q1.view(torch.uint8))
         assert torch.equal(si0.reshape(1), si1.reshape(1))
         assert amax.item() == x.abs().amax().float().item()
@@ -133,6 +134,7 @@ def test_history_and_bad_amax_keep_scale():
     st.amaxes[0, 0] = float("nan")
     D.update_scales()  # a NaN amax keeps the scale
     assert torch.equal(st.scales, kept)
+
 
 def test_graph_capture():
     torch.manual_seed(2)

@@ -37,24 +37,33 @@ def validate_combined_1f1b_edges(args) -> None:
         return
     if type(head) is not int or head < 0 or head >= args.num_layers:
         raise ValueError(f"{HEAD} must be an integer in [0, num_layers); got {head!r}.")
-    if not (type(tail) is bool or (type(tail) is int and tail >= 0)):
-        raise ValueError(f"{TAIL} must be true, false or a non-negative layer count; got {tail!r}.")
+    if not (type(tail) is bool or (type(tail) is int and 0 <= tail <= args.num_layers)):
+        raise ValueError(f"{TAIL} must be true, false or a layer count in [0, num_layers]; got {tail!r}.")
     if not getattr(args, "overlap_moe_expert_parallel_comm", False):
         raise ValueError(f"{HEAD}/{TAIL} require overlap_moe_expert_parallel_comm=True.")
     if args.pipeline_model_parallel_size != 1:
         raise ValueError(f"{HEAD}/{TAIL} apply to the PP1 combined-1F1B schedule only.")
     if tail and not (
-        getattr(args, "turbo_fused_grouped_gemm_delay_wgrad", False) or getattr(args, "delay_wgrad_compute", False)
+        getattr(args, "turbo_fused_grouped_gemm_delay_wgrad", False)
+        or getattr(args, "delay_wgrad_compute", False)
     ):
-        raise ValueError(f"{TAIL} needs a deferred expert wgrad: turbo_fused_grouped_gemm_delay_wgrad or delay_wgrad_compute.")
+        raise ValueError(
+            f"{TAIL} needs a deferred expert wgrad: turbo_fused_grouped_gemm_delay_wgrad or delay_wgrad_compute."
+        )
     if args.hidden_dropout or args.attention_dropout:
-        raise ValueError(f"{HEAD}/{TAIL} reorder the layer passes, so they need hidden/attention dropout of 0.")
+        raise ValueError(
+            f"{HEAD}/{TAIL} reorder the layer passes, so they need hidden/attention dropout of 0."
+        )
     if getattr(args, "fp8", None) and getattr(args, "fp8_recipe", None) in ("delayed", "Fp8Recipe.delayed"):
-        raise ValueError(f"{HEAD}/{TAIL} do not support the delayed FP8 recipe (its amax history follows the forward order).")
+        raise ValueError(
+            f"{HEAD}/{TAIL} do not support the delayed FP8 recipe (its amax history follows the forward order)."
+        )
     if getattr(args, "moe_input_jitter_eps", None):
         raise ValueError(f"{HEAD}/{TAIL} need moe_input_jitter_eps unset (its RNG draws would change order).")
     if getattr(args, "cuda_graph_impl", "none") == "transformer_engine":
-        raise ValueError(f"{HEAD}/{TAIL} do not support cuda_graph_impl=transformer_engine (its capture order is today's).")
+        raise ValueError(
+            f"{HEAD}/{TAIL} do not support cuda_graph_impl=transformer_engine (it captures the layers in the default schedule's order)."
+        )
     for refused in (
         "use_megatron_fsdp",
         "use_torch_fsdp2",
@@ -95,4 +104,6 @@ def patch_combined_1f1b_edges(ctx: PatchContext) -> None:
     args = get_args(ctx)
     validate_combined_1f1b_edges(args)
     install(getattr(args, HEAD, 0) or 0, getattr(args, TAIL, False))
-    log_rank_0(f"[Patch:{_PATCH_KEY}] head prefix layers={getattr(args, HEAD, 0)}, tail defer wgrad={getattr(args, TAIL, False)}")
+    log_rank_0(
+        f"[Patch:{_PATCH_KEY}] head prefix layers={getattr(args, HEAD, 0)}, tail defer wgrad={getattr(args, TAIL, False)}"
+    )

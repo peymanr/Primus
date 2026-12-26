@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""``ce_backward_top_out`` (B16 prototype): the cross-entropy backward with B13's FP8 top-out cast fused in
+"""``ce_backward_top_out`` : the cross-entropy backward with the FP8 top-out cast fused in
 gives bitwise ``cast_rows_top_out`` of the BF16 cross-entropy gradient (the deferred cross entropy's
 round-once kernel, the arithmetic of TE's ``cross_entropy_backward_kernel``) and its transpose, in every
 kernel configuration, on flat and peaked logits, with an ignored label and a ragged shape. GPU only."""
@@ -17,8 +17,12 @@ if not torch.cuda.is_available():
 import triton  # noqa: E402
 
 from primus.backends.megatron.core.extensions._triton.output_rowwise_dgrad import (  # noqa: E402
-    cast_rows_top_out, ce_backward_top_out)
-from primus.backends.megatron.patches.te_patches import cross_entropy_deferred_patches as cedp  # noqa: E402
+    cast_rows_top_out,
+    ce_backward_top_out,
+)
+from primus.backends.megatron.patches.te_patches import (  # noqa: E402
+    cross_entropy_deferred_patches as cedp,
+)
 
 F8 = torch.float8_e4m3fn
 
@@ -27,11 +31,28 @@ def reference(x, y, up):
     T, V = x.shape
     stats = torch.empty((T, 2), dtype=torch.float32, device="cuda")
     loss = torch.empty(T, dtype=torch.float32, device="cuda")
-    cedp._loss_stats_kernel[(T,)](x, y, stats, loss, V, cedp.IGNORE_INDEX,
-                                  min(cedp.MAX_BLOCK, triton.next_power_of_2(V)), num_warps=cedp.NUM_WARPS)
+    cedp._loss_stats_kernel[(T,)](
+        x,
+        y,
+        stats,
+        loss,
+        V,
+        cedp.IGNORE_INDEX,
+        min(cedp.MAX_BLOCK, triton.next_power_of_2(V)),
+        num_warps=cedp.NUM_WARPS,
+    )
     dy = x.clone()
-    cedp._deferred_grad_kernel[(T,)](dy, y, stats, up, V, cedp.IGNORE_INDEX, True,
-                                     min(cedp.GRAD_BLOCK, triton.next_power_of_2(V)), num_warps=cedp.GRAD_WARPS)
+    cedp._deferred_grad_kernel[(T,)](
+        dy,
+        y,
+        stats,
+        up,
+        V,
+        cedp.IGNORE_INDEX,
+        True,
+        min(cedp.GRAD_BLOCK, triton.next_power_of_2(V)),
+        num_warps=cedp.GRAD_WARPS,
+    )
     return stats, dy
 
 

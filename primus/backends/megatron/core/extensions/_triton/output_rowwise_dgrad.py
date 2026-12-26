@@ -12,7 +12,7 @@ For the hipBLASLt route (``turbo_fp8_output_layer_bwd_impl``): ``transpose_2d`` 
 to [V, T] for the weight-gradient GEMM) and ``cast_cols_t`` (a [R, C] tensor, optionally scaled per row,
 cast to FP8 with one scale per column and written transposed, the layout hipBLASLt takes as B).
 
-``ce_backward_top_out`` (``turbo_fp8_output_layer_ce_fused_topout``, B16's kernel): the cross-entropy
+``ce_backward_top_out`` (``turbo_fp8_output_layer_ce_fused_topout``): the cross-entropy
 backward and that cast in one pass over the logits. From the BF16 logits and the forward's softmax
 statistics it builds each gradient entry as TE's ``cross_entropy_backward_kernel`` does
 (``(softmax - onehot) * grad_output[t]`` in FP32, rounded once to BF16) and writes the FP8 rows, their
@@ -25,8 +25,19 @@ import triton.language as tl
 
 
 @triton.jit
-def _cast_rows_top_out_kernel(x_ptr, q_ptr, scale_inv_ptr, idx_ptr, val_ptr, V, stride_x, stride_q,
-                              FP8_MAX: tl.constexpr, TAKE_TOP: tl.constexpr, BLOCK: tl.constexpr):
+def _cast_rows_top_out_kernel(
+    x_ptr,
+    q_ptr,
+    scale_inv_ptr,
+    idx_ptr,
+    val_ptr,
+    V,
+    stride_x,
+    stride_q,
+    FP8_MAX: tl.constexpr,
+    TAKE_TOP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
     row = tl.program_id(0)
     x_row = x_ptr + row.to(tl.int64) * stride_x
     q_row = q_ptr + row.to(tl.int64) * stride_q
@@ -71,9 +82,20 @@ def cast_rows_top_out(x: torch.Tensor, fp8_dtype: torch.dtype, take_top: bool = 
     scale_inv = torch.empty(T, device=x.device, dtype=torch.float32)
     idx = torch.empty(T, device=x.device, dtype=torch.int32) if take_top else scale_inv
     val = torch.empty(T, device=x.device, dtype=torch.float32) if take_top else scale_inv
-    _cast_rows_top_out_kernel[(T,)](x, q, scale_inv, idx, val, V, x.stride(0), q.stride(0),
-                                    FP8_MAX=float(torch.finfo(fp8_dtype).max), TAKE_TOP=take_top,
-                                    BLOCK=block, num_warps=8)
+    _cast_rows_top_out_kernel[(T,)](
+        x,
+        q,
+        scale_inv,
+        idx,
+        val,
+        V,
+        x.stride(0),
+        q.stride(0),
+        FP8_MAX=float(torch.finfo(fp8_dtype).max),
+        TAKE_TOP=take_top,
+        BLOCK=block,
+        num_warps=8,
+    )
     return q, scale_inv, (idx if take_top else None), (val if take_top else None)
 
 
@@ -95,7 +117,9 @@ def _add_top_rows_kernel(out_ptr, w_ptr, idx_ptr, val_ptr, H, stride_o, stride_w
 def add_top_rows(out: torch.Tensor, weight: torch.Tensor, idx: torch.Tensor, val: torch.Tensor):
     """In place: ``out[t] += val[t] * weight[idx[t]]`` (FP32 sum, one rounding to out's dtype)."""
     T, H = out.shape
-    _add_top_rows_kernel[(T,)](out, weight, idx, val, H, out.stride(0), weight.stride(0), BLOCK=1024, num_warps=4)
+    _add_top_rows_kernel[(T,)](
+        out, weight, idx, val, H, out.stride(0), weight.stride(0), BLOCK=1024, num_warps=4
+    )
     return out
 
 
@@ -134,8 +158,18 @@ def _col_amax_kernel(x_ptr, rs_ptr, part_ptr, R, C, HAS_RS: tl.constexpr, BR: tl
 
 
 @triton.jit
-def _cast_cols_t_kernel(x_ptr, rs_ptr, scale_ptr, y_ptr, R, C, FP8_MAX: tl.constexpr, HAS_RS: tl.constexpr,
-                        BR: tl.constexpr, BC: tl.constexpr):
+def _cast_cols_t_kernel(
+    x_ptr,
+    rs_ptr,
+    scale_ptr,
+    y_ptr,
+    R,
+    C,
+    FP8_MAX: tl.constexpr,
+    HAS_RS: tl.constexpr,
+    BR: tl.constexpr,
+    BC: tl.constexpr,
+):
     pid_r = tl.program_id(0)
     pid_c = tl.program_id(1)
     rows = (pid_r * BR + tl.arange(0, BR)).to(tl.int64)
@@ -149,8 +183,13 @@ def _cast_cols_t_kernel(x_ptr, rs_ptr, scale_ptr, y_ptr, R, C, FP8_MAX: tl.const
     tl.store(y_ptr + cols[:, None] * R + rows[None, :], tl.trans(y), mask=tl.trans(m))
 
 
-def cast_cols_t(x: torch.Tensor, fp8_dtype: torch.dtype, row_scale: torch.Tensor = None,
-                block_r: int = 64, block_c: int = 64):
+def cast_cols_t(
+    x: torch.Tensor,
+    fp8_dtype: torch.dtype,
+    row_scale: torch.Tensor = None,
+    block_r: int = 64,
+    block_c: int = 64,
+):
     """x [R, C] (BF16, contiguous), optionally times ``row_scale`` [R] (FP32) per row, cast to FP8 with one
     scale per column -> (x'^T [C, R] FP8 contiguous, scale_inv [C] FP32). ``x'^T.t()`` is the column-major
     [R, C] operand hipBLASLt's scaled GEMM takes as B, with ``scale_inv.view(1, C)`` as its scale."""
@@ -165,8 +204,9 @@ def cast_cols_t(x: torch.Tensor, fp8_dtype: torch.dtype, row_scale: torch.Tensor
     fp8_max = float(torch.finfo(fp8_dtype).max)
     scale = torch.where(amax > 0, fp8_max / amax, torch.ones_like(amax))
     y = torch.empty((C, R), device=x.device, dtype=fp8_dtype)
-    _cast_cols_t_kernel[(nr, triton.cdiv(C, block_c))](x, rs, scale, y, R, C, FP8_MAX=fp8_max, HAS_RS=has_rs,
-                                                         BR=block_r, BC=block_c)
+    _cast_cols_t_kernel[(nr, triton.cdiv(C, block_c))](
+        x, rs, scale, y, R, C, FP8_MAX=fp8_max, HAS_RS=has_rs, BR=block_r, BC=block_c
+    )
     return y, 1.0 / scale
 
 
@@ -175,9 +215,10 @@ def _ce_grad(x_ptr, y, m, d, up, rows, cols, mask, stride_x, IGNORE: tl.constexp
     """The cross-entropy gradient tile for logits ``rows`` x ``cols``, rounded once to BF16 (returned as
     FP32): ``(exp(x - max) / denom - onehot(label)) * grad_output``, 0 on ignored rows. This is the
     arithmetic of TE's ``cross_entropy_backward_kernel`` (and of the deferred cross entropy's round-once
-    path); the unit test and ``tools/ce_bwd_topout/b16_check.py`` hold it bitwise to them."""
-    x = tl.load(x_ptr + rows.to(tl.int64)[:, None] * stride_x + cols[None, :], mask=mask,
-                other=float("-inf")).to(tl.float32)
+    path); the unit tests hold it bitwise to them."""
+    x = tl.load(
+        x_ptr + rows.to(tl.int64)[:, None] * stride_x + cols[None, :], mask=mask, other=float("-inf")
+    ).to(tl.float32)
     p = tl.exp(x - m[:, None]) / d[:, None]
     g = tl.where(cols[None, :] == y[:, None], p - 1.0, p)
     # TE writes +0 on ignored rows, whatever the sign of grad_output
@@ -195,8 +236,25 @@ def _ce_row_inputs(y_ptr, m_ptr, d_ptr, up_ptr, rows, rmask, stride_m, stride_d,
 
 
 @triton.jit
-def _ce_top_stats(x_ptr, y, m, d, up, rows, rmask, V, stride_x, scale_ptr, scale_inv_ptr, idx_ptr, val_ptr,
-                  FP8_MAX: tl.constexpr, IGNORE: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr):
+def _ce_top_stats(
+    x_ptr,
+    y,
+    m,
+    d,
+    up,
+    rows,
+    rmask,
+    V,
+    stride_x,
+    scale_ptr,
+    scale_inv_ptr,
+    idx_ptr,
+    val_ptr,
+    FP8_MAX: tl.constexpr,
+    IGNORE: tl.constexpr,
+    BT: tl.constexpr,
+    BV: tl.constexpr,
+):
     """Pass 1 over the rows: the largest |g| (its first index) and the largest of the rest, with
     cast_rows_top_out's update rule; stores scale_inv, idx, val and returns (scale, idx)."""
     offs = tl.arange(0, BV)
@@ -226,8 +284,26 @@ def _ce_top_stats(x_ptr, y, m, d, up, rows, rmask, V, stride_x, scale_ptr, scale
 
 
 @triton.jit
-def _ce_top_write(x_ptr, q_ptr, qt_ptr, y, m, d, up, scale, i1, rows, rmask, cols, T, V, stride_x,
-                  FP8_MAX: tl.constexpr, IGNORE: tl.constexpr, TRANSPOSE: tl.constexpr):
+def _ce_top_write(
+    x_ptr,
+    q_ptr,
+    qt_ptr,
+    y,
+    m,
+    d,
+    up,
+    scale,
+    i1,
+    rows,
+    rmask,
+    cols,
+    T,
+    V,
+    stride_x,
+    FP8_MAX: tl.constexpr,
+    IGNORE: tl.constexpr,
+    TRANSPOSE: tl.constexpr,
+):
     cmask = cols < V
     mask = rmask[:, None] & cmask[None, :]
     g = _ce_grad(x_ptr, y, m, d, up, rows, cols, mask, stride_x, IGNORE)
@@ -235,19 +311,38 @@ def _ce_top_write(x_ptr, q_ptr, qt_ptr, y, m, d, up, scale, i1, rows, rmask, col
     q = tl.minimum(tl.maximum(g * scale[:, None], -FP8_MAX), FP8_MAX).to(q_ptr.dtype.element_ty)
     tl.store(q_ptr + rows.to(tl.int64)[:, None] * V + cols[None, :], q, mask=mask)
     if TRANSPOSE:  # q^T is passed as bytes; the transpose of FP8 values goes through their bits
-        tl.store(qt_ptr + cols.to(tl.int64)[:, None] * T + rows[None, :], tl.trans(q.to(tl.uint8, bitcast=True)),
-                 mask=cmask[:, None] & rmask[None, :])
+        tl.store(
+            qt_ptr + cols.to(tl.int64)[:, None] * T + rows[None, :],
+            tl.trans(q.to(tl.uint8, bitcast=True)),
+            mask=cmask[:, None] & rmask[None, :],
+        )
 
 
 @triton.jit
-def _ce_top_fast(x_ptr, y, m, d, up, rows, rmask, stride_x, scale_ptr, scale_inv_ptr, idx_ptr, val_ptr,
-                 FP8_MAX: tl.constexpr, IGNORE: tl.constexpr):
+def _ce_top_fast(
+    x_ptr,
+    y,
+    m,
+    d,
+    up,
+    rows,
+    rmask,
+    stride_x,
+    scale_ptr,
+    scale_inv_ptr,
+    idx_ptr,
+    val_ptr,
+    FP8_MAX: tl.constexpr,
+    IGNORE: tl.constexpr,
+):
     """Rows whose top entry is known without reading them; stores their outputs and returns the mask of the
     others. If the label's logit is below the row max, some other entry holds the max, so the largest
     non-label |g| is that entry's |g| (|g| grows with x off the label; the BF16 rounding keeps the order). If the label's |g| is strictly larger,
     it is the row's unique largest: idx = label, amax = that g. Ignored rows are all zero (idx 0, scale 1)."""
     valid = (y >= 0) & (y != IGNORE)
-    xl = tl.load(x_ptr + rows.to(tl.int64) * stride_x + y, mask=rmask & valid, other=float("-inf")).to(tl.float32)
+    xl = tl.load(x_ptr + rows.to(tl.int64) * stride_x + y, mask=rmask & valid, other=float("-inf")).to(
+        tl.float32
+    )
     pl = tl.exp(xl - m) / d
     gl = ((pl - 1.0) * up).to(tl.bfloat16).to(tl.float32)
     pm = tl.exp(m - m) / d
@@ -265,62 +360,227 @@ def _ce_top_fast(x_ptr, y, m, d, up, rows, rmask, stride_x, scale_ptr, scale_inv
 
 
 @triton.jit
-def _ce_backward_top_out_kernel(x_ptr, y_ptr, m_ptr, d_ptr, up_ptr, q_ptr, qt_ptr, scale_ptr, scale_inv_ptr, idx_ptr,
-                                val_ptr, T, V, stride_x, stride_m, stride_d, FP8_MAX: tl.constexpr,
-                                IGNORE: tl.constexpr, TRANSPOSE: tl.constexpr, FAST: tl.constexpr,
-                                BT: tl.constexpr, BV: tl.constexpr):
+def _ce_backward_top_out_kernel(
+    x_ptr,
+    y_ptr,
+    m_ptr,
+    d_ptr,
+    up_ptr,
+    q_ptr,
+    qt_ptr,
+    scale_ptr,
+    scale_inv_ptr,
+    idx_ptr,
+    val_ptr,
+    T,
+    V,
+    stride_x,
+    stride_m,
+    stride_d,
+    FP8_MAX: tl.constexpr,
+    IGNORE: tl.constexpr,
+    TRANSPOSE: tl.constexpr,
+    FAST: tl.constexpr,
+    BT: tl.constexpr,
+    BV: tl.constexpr,
+):
     """One kernel: BT rows per program, the statistics pass (for the rows that need it), then the write."""
     rows = tl.program_id(0) * BT + tl.arange(0, BT)
     rmask = rows < T
     y, m, d, up = _ce_row_inputs(y_ptr, m_ptr, d_ptr, up_ptr, rows, rmask, stride_m, stride_d, IGNORE)
     slow = rmask
     if FAST:
-        slow = _ce_top_fast(x_ptr, y, m, d, up, rows, rmask, stride_x, scale_ptr, scale_inv_ptr, idx_ptr,
-                            val_ptr, FP8_MAX, IGNORE)
+        slow = _ce_top_fast(
+            x_ptr,
+            y,
+            m,
+            d,
+            up,
+            rows,
+            rmask,
+            stride_x,
+            scale_ptr,
+            scale_inv_ptr,
+            idx_ptr,
+            val_ptr,
+            FP8_MAX,
+            IGNORE,
+        )
     if tl.sum(slow.to(tl.int32), axis=0) > 0:
-        _ce_top_stats(x_ptr, y, m, d, up, rows, slow, V, stride_x, scale_ptr, scale_inv_ptr, idx_ptr, val_ptr,
-                      FP8_MAX, IGNORE, BT, BV)
+        _ce_top_stats(
+            x_ptr,
+            y,
+            m,
+            d,
+            up,
+            rows,
+            slow,
+            V,
+            stride_x,
+            scale_ptr,
+            scale_inv_ptr,
+            idx_ptr,
+            val_ptr,
+            FP8_MAX,
+            IGNORE,
+            BT,
+            BV,
+        )
     tl.debug_barrier()
     scale = tl.load(scale_ptr + rows, mask=rmask, other=1.0)
     i1 = tl.load(idx_ptr + rows, mask=rmask, other=-1)
     for start in range(0, V, BV):
-        _ce_top_write(x_ptr, q_ptr, qt_ptr, y, m, d, up, scale, i1, rows, rmask, start + tl.arange(0, BV), T,
-                      V, stride_x, FP8_MAX, IGNORE, TRANSPOSE)
+        _ce_top_write(
+            x_ptr,
+            q_ptr,
+            qt_ptr,
+            y,
+            m,
+            d,
+            up,
+            scale,
+            i1,
+            rows,
+            rmask,
+            start + tl.arange(0, BV),
+            T,
+            V,
+            stride_x,
+            FP8_MAX,
+            IGNORE,
+            TRANSPOSE,
+        )
 
 
 @triton.jit
-def _ce_top_stats_kernel(x_ptr, y_ptr, m_ptr, d_ptr, up_ptr, scale_ptr, scale_inv_ptr, idx_ptr, val_ptr, T, V,
-                         stride_x, stride_m, stride_d, FP8_MAX: tl.constexpr, IGNORE: tl.constexpr,
-                         FAST: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr):
+def _ce_top_stats_kernel(
+    x_ptr,
+    y_ptr,
+    m_ptr,
+    d_ptr,
+    up_ptr,
+    scale_ptr,
+    scale_inv_ptr,
+    idx_ptr,
+    val_ptr,
+    T,
+    V,
+    stride_x,
+    stride_m,
+    stride_d,
+    FP8_MAX: tl.constexpr,
+    IGNORE: tl.constexpr,
+    FAST: tl.constexpr,
+    BT: tl.constexpr,
+    BV: tl.constexpr,
+):
     rows = tl.program_id(0) * BT + tl.arange(0, BT)
     rmask = rows < T
     y, m, d, up = _ce_row_inputs(y_ptr, m_ptr, d_ptr, up_ptr, rows, rmask, stride_m, stride_d, IGNORE)
     if FAST:
-        rmask = _ce_top_fast(x_ptr, y, m, d, up, rows, rmask, stride_x, scale_ptr, scale_inv_ptr, idx_ptr,
-                             val_ptr, FP8_MAX, IGNORE)
+        rmask = _ce_top_fast(
+            x_ptr,
+            y,
+            m,
+            d,
+            up,
+            rows,
+            rmask,
+            stride_x,
+            scale_ptr,
+            scale_inv_ptr,
+            idx_ptr,
+            val_ptr,
+            FP8_MAX,
+            IGNORE,
+        )
     if tl.sum(rmask.to(tl.int32), axis=0) > 0:
-        _ce_top_stats(x_ptr, y, m, d, up, rows, rmask, V, stride_x, scale_ptr, scale_inv_ptr, idx_ptr, val_ptr,
-                      FP8_MAX, IGNORE, BT, BV)
+        _ce_top_stats(
+            x_ptr,
+            y,
+            m,
+            d,
+            up,
+            rows,
+            rmask,
+            V,
+            stride_x,
+            scale_ptr,
+            scale_inv_ptr,
+            idx_ptr,
+            val_ptr,
+            FP8_MAX,
+            IGNORE,
+            BT,
+            BV,
+        )
 
 
 @triton.jit
-def _ce_top_write_kernel(x_ptr, y_ptr, m_ptr, d_ptr, up_ptr, q_ptr, qt_ptr, scale_ptr, idx_ptr, T, V,
-                         stride_x, stride_m, stride_d, FP8_MAX: tl.constexpr, IGNORE: tl.constexpr,
-                         TRANSPOSE: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr):
+def _ce_top_write_kernel(
+    x_ptr,
+    y_ptr,
+    m_ptr,
+    d_ptr,
+    up_ptr,
+    q_ptr,
+    qt_ptr,
+    scale_ptr,
+    idx_ptr,
+    T,
+    V,
+    stride_x,
+    stride_m,
+    stride_d,
+    FP8_MAX: tl.constexpr,
+    IGNORE: tl.constexpr,
+    TRANSPOSE: tl.constexpr,
+    BT: tl.constexpr,
+    BV: tl.constexpr,
+):
     """Pass 2 as its own 2D-tiled kernel (BT x BV tiles), for coalesced q and q^T writes."""
     rows = tl.program_id(1) * BT + tl.arange(0, BT)
     rmask = rows < T
     y, m, d, up = _ce_row_inputs(y_ptr, m_ptr, d_ptr, up_ptr, rows, rmask, stride_m, stride_d, IGNORE)
     scale = tl.load(scale_ptr + rows, mask=rmask, other=1.0)
     i1 = tl.load(idx_ptr + rows, mask=rmask, other=-1)
-    _ce_top_write(x_ptr, q_ptr, qt_ptr, y, m, d, up, scale, i1, rows, rmask, tl.program_id(0) * BV +
-                  tl.arange(0, BV), T, V, stride_x, FP8_MAX, IGNORE, TRANSPOSE)
+    _ce_top_write(
+        x_ptr,
+        q_ptr,
+        qt_ptr,
+        y,
+        m,
+        d,
+        up,
+        scale,
+        i1,
+        rows,
+        rmask,
+        tl.program_id(0) * BV + tl.arange(0, BV),
+        T,
+        V,
+        stride_x,
+        FP8_MAX,
+        IGNORE,
+        TRANSPOSE,
+    )
 
 
-def ce_backward_top_out(logits: torch.Tensor, labels: torch.Tensor, row_max: torch.Tensor,
-                        row_denom: torch.Tensor, grad_output: torch.Tensor, fp8_dtype: torch.dtype,
-                        transpose: bool = True, ignore_index: int = -100, split: bool = True, fast: bool = True,
-                        stats_cfg=(4, 1024, 8), write_cfg=(128, 128, 8), fused_cfg=(16, 256, 8)):
+def ce_backward_top_out(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    row_max: torch.Tensor,
+    row_denom: torch.Tensor,
+    grad_output: torch.Tensor,
+    fp8_dtype: torch.dtype,
+    transpose: bool = True,
+    ignore_index: int = -100,
+    split: bool = True,
+    fast: bool = True,
+    stats_cfg=(4, 1024, 8),
+    write_cfg=(128, 128, 8),
+    fused_cfg=(16, 256, 8),
+):
     """logits [T, V] BF16 (rows contiguous), labels [T], the forward's FP32 row max and softmax denominator
     [T] (any stride) and grad_output [T] -> (q FP8 [T, V], q^T FP8 [V, T] or None, scale_inv FP32 [T],
     index int32 [T], value FP32 [T]): ``cast_rows_top_out`` of the cross-entropy gradient, which is never
@@ -343,16 +603,72 @@ def ce_backward_top_out(logits: torch.Tensor, labels: torch.Tensor, row_max: tor
     if split:
         bt, bv, w = stats_cfg
         _ce_top_stats_kernel[(triton.cdiv(T, bt),)](
-            logits, labels, row_max, row_denom, up, scale, scale_inv, idx, val, T, V, logits.stride(0),
-            row_max.stride(0), row_denom.stride(0), FAST=fast, BT=bt, BV=bv, num_warps=w, **common)
+            logits,
+            labels,
+            row_max,
+            row_denom,
+            up,
+            scale,
+            scale_inv,
+            idx,
+            val,
+            T,
+            V,
+            logits.stride(0),
+            row_max.stride(0),
+            row_denom.stride(0),
+            FAST=fast,
+            BT=bt,
+            BV=bv,
+            num_warps=w,
+            **common,
+        )
         bt, bv, w = write_cfg
         _ce_top_write_kernel[(triton.cdiv(V, bv), triton.cdiv(T, bt))](
-            logits, labels, row_max, row_denom, up, q, qt_bytes, scale, idx, T, V, logits.stride(0),
-            row_max.stride(0), row_denom.stride(0), TRANSPOSE=transpose, BT=bt, BV=bv, num_warps=w, **common)
+            logits,
+            labels,
+            row_max,
+            row_denom,
+            up,
+            q,
+            qt_bytes,
+            scale,
+            idx,
+            T,
+            V,
+            logits.stride(0),
+            row_max.stride(0),
+            row_denom.stride(0),
+            TRANSPOSE=transpose,
+            BT=bt,
+            BV=bv,
+            num_warps=w,
+            **common,
+        )
     else:
         bt, bv, w = fused_cfg
         _ce_backward_top_out_kernel[(triton.cdiv(T, bt),)](
-            logits, labels, row_max, row_denom, up, q, qt_bytes, scale, scale_inv, idx, val, T, V, logits.stride(0),
-            row_max.stride(0), row_denom.stride(0), TRANSPOSE=transpose, FAST=fast, BT=bt, BV=bv, num_warps=w,
-            **common)
+            logits,
+            labels,
+            row_max,
+            row_denom,
+            up,
+            q,
+            qt_bytes,
+            scale,
+            scale_inv,
+            idx,
+            val,
+            T,
+            V,
+            logits.stride(0),
+            row_max.stride(0),
+            row_denom.stride(0),
+            TRANSPOSE=transpose,
+            FAST=fast,
+            BT=bt,
+            BV=bv,
+            num_warps=w,
+            **common,
+        )
     return q, (qt if transpose else None), scale_inv, idx, val

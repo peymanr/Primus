@@ -74,6 +74,9 @@ def test_the_supported_configuration_is_accepted(mod, monkeypatch):
     monkeypatch.setenv("ENABLE_SDMA_ALLGATHER", "0")
     monkeypatch.setenv("MEGATRON_PARAM_GATHER_BACKEND", "  ")
     mod.validate_expert_fp8_gather(args())
+    for native in ("nccl", "disabled"):  # the documented ways to pick the native all-gather
+        monkeypatch.setenv("MEGATRON_PARAM_GATHER_BACKEND", native)
+        mod.validate_expert_fp8_gather(args())
 
 
 @pytest.mark.parametrize(

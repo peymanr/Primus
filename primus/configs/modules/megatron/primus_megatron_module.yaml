@@ -92,7 +92,7 @@ early_expert_param_gather: false
 # Requires two non-interleaved stages and activation memory for the additional prefix.
 pipeline_forward_prefix_layers: 0
 # PP1 combined 1F1B (overlap_moe_expert_parallel_comm): run micro-batch 1's first k layers interleaved with
-# micro-batch 0's forward (layer l of mb0, then of mb1); the pair (F1,B0) resumes mb1 at layer k. 0 = today.
+# micro-batch 0's forward (layer l of mb0, then of mb1); the pair (F1,B0) resumes mb1 at layer k. 0 keeps the default schedule.
 # Costs k layers of mb1's activations from the head on. Same loss and gradients, bitwise.
 combined_1f1b_head_prefix_layers: 0
 # PP1 combined 1F1B: hold the expert wgrads (mlp backward_dw) of the next-to-last micro-batch's last-run layers and
@@ -130,8 +130,8 @@ expert_fp8_gather_release_u8: false
 # expert data-parallel group, and each rank dequantizes and sums its 8-bit chunks in FP32 into its
 # shard. About half the bytes of the reduce-scatter with grad_reduce_in_bf16 (a quarter with FP32
 # gradient buffers); the result differs from it by FP8 rounding. Dense buckets, and expert
-# data-parallel groups of one rank, are unchanged. Requires experts and the distributed optimizer with one
-# instance; refused with ddp_reduce_scatter_with_fp32_accumulation and FSDP. With
+# data-parallel groups of one rank, are unchanged. Requires experts, expert_model_parallel_size >= 2 and the
+# distributed optimizer with one instance; refused with ddp_reduce_scatter_with_fp32_accumulation and FSDP. With
 # MEGATRON_GRAD_REDUCE_BACKEND=rccl_sdma only the dense buckets take the copy engine. The quantize, the
 # all-to-all and the sum run on side streams; adds one send and one receive buffer of the largest
 # expert bucket in FP8 (about its BFloat16 size together), kept for the training.
